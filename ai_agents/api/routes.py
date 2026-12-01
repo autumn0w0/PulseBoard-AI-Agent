@@ -303,7 +303,8 @@ def _load_dashboard(project_id: uuid.UUID):
 
 
 @router.get("/projects/{project_id}/dashboard", tags=["Dashboard"])
-def get_dashboard(project_id: uuid.UUID):
+def get_dashboard(project_id: uuid.UUID,
+                  debug: bool = Query(False, description="Include each widget's SQL")):
     """
     The dashboard with live data for every widget.
 
@@ -312,7 +313,8 @@ def get_dashboard(project_id: uuid.UUID):
     ({columns, rows} for charts; {value, label, previous, change_pct} for KPIs).
     """
     project, dataset, spec = _load_dashboard(project_id)
-    widgets = render_dashboard(project["schema_name"], spec)
+    widgets = render_dashboard(project["schema_name"], spec, include_sql=debug,
+                               columns=dataset["columns"] if dataset else None)
     return {
         "status": "success",
         "project_id": str(project_id),
@@ -321,6 +323,7 @@ def get_dashboard(project_id: uuid.UUID):
         "generated_by": spec.get("generated_by"),
         "dataset": {"filename": dataset["filename"], "row_count": dataset["row_count"]} if dataset else None,
         "widgets": widgets,
+        "skipped": spec.get("skipped", []),  # charts the AI suggested that were rejected, and why
     }
 
 

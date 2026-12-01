@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from helpers.database.pg_models import Dashboard, Project
-from helpers.database.postgres import get_session
+from helpers.database.postgres import get_session, quote_ident
 from helpers.llm.call_llm import call_llm_json
 from helpers.logger import get_logger
 from pipelines.dashboard.kpis import (
@@ -25,7 +25,7 @@ from pipelines.dashboard.kpis import (
     evaluate_candidates,
     run_kpi,
 )
-from pipelines.dashboard.widgets import WidgetError, compile_widget, run_widget
+from pipelines.dashboard.widgets import WidgetError, compile_widget, run_widget, unit_scale
 
 logger = get_logger(__name__)
 
@@ -199,17 +199,65 @@ def _materialise(schema: str, plan: Dict[str, Any], columns: List[Dict[str, Any]
     return kpi_widgets, charts, problems
 
 
+TREND_TYPES = ("line", "area")
+CHART_H = 3  # grid rows per chart (~300px) so a whole dashboard fits on about one screen
+
+
 def layout_widgets(widgets: List[Dict[str, Any]]) -> None:
-    """Flow widgets into a 12-column grid (x, y, w, h), in order."""
-    x = y = row_h = 0
-    for w in widgets:
-        lay = w.setdefault("layout", {"w": 3, "h": 1} if w["type"] == "kpi" else {"w": 6, "h": 4})
-        width = min(lay.get("w", 6), GRID_COLUMNS)
-        if x + width > GRID_COLUMNS:
-            x, y, row_h = 0, y + row_h, 0
-        lay.update(x=x, y=y, w=width)
-        x += width
-        row_h = max(row_h, lay.get("h", 4))
+    """
+    Pack widgets into a compact one-screen "bento" dashboard on a 12-column grid
+    (sets x, y, w, h and re-orders the list in place so small screens read the same way):
+
+        row 0   KPI strip – every KPI side by side
+        then    hero trend (8 cols) + a chart (4 cols)
+                remaining charts three per row (4 cols each)
+                map (4 cols) and table (8 cols) at the end
+        any row left part-empty is stretched so there are no holes.
+    """
+    kpis = [w for w in widgets if w["type"] == "kpi"]
+    charts = [w for w in widgets if w["type"] != "kpi"]
+    hero = next((w for w in charts if w["type"] in TREND_TYPES), None)
+    maps = [w for w in charts if w["type"] == "map"]
+    tables = [w for w in charts if w["type"] == "table"]
+    pool = [w for w in charts if w is not hero and w["type"] not in ("map", "table")]
+
+    ordered: List[Dict[str, Any]] = []
+    y = 0
+    if kpis:  # the UI lays KPIs out as an even strip; these widths are for other consumers
+        width = max(1, GRID_COLUMNS // len(kpis))
+        for i, w in enumerate(kpis):
+            w["layout"] = {"x": min(i * width, GRID_COLUMNS - 1), "y": 0, "w": width, "h": 1}
+            ordered.append(w)
+        y = 1
+
+    rows: List[List[Tuple[Dict[str, Any], int]]] = []
+    for w in ([hero] if hero else []) + pool + maps + tables:
+        width = 8 if w is hero or w["type"] == "table" else 4
+        row = next((r for r in rows if sum(c for _, c in r) + width <= GRID_COLUMNS), None)
+        if row is None:
+            rows.append([(w, width)])
+        else:
+            row.append((w, width))
+
+    # a lone 4-wide chart after a row of three → two rows of two instead of one stretched chart
+    if len(rows) >= 2 and len(rows[-1]) == 1 and rows[-1][0][1] == 4 and [c for _, c in rows[-2]] == [4, 4, 4]:
+        rows[-1].insert(0, rows[-2].pop())
+
+    for row in rows:
+        widths = [c for _, c in row]
+        spare = GRID_COLUMNS - sum(widths)
+        if spare:
+            if len(set(widths)) == 1:
+                widths = [GRID_COLUMNS // len(row)] * len(row)
+            else:
+                widths[widths.index(max(widths))] += spare
+        x = 0
+        for (w, _), width in zip(row, widths):
+            w["layout"] = {"x": x, "y": y, "w": width, "h": CHART_H}
+            ordered.append(w)
+            x += width
+        y += CHART_H
+    widgets[:] = ordered
 
 
 def generate_dashboard(project_id, progress: Optional[ProgressFn] = None) -> Dict[str, Any]:
@@ -285,8 +333,39 @@ def generate_dashboard(project_id, progress: Optional[ProgressFn] = None) -> Dic
 # ---------------------------------------------------------------------------
 # Render (spec + live data)
 # ---------------------------------------------------------------------------
-def render_widget(schema: str, w: Dict[str, Any]) -> Dict[str, Any]:
-    out = {k: v for k, v in w.items() if k not in ("sql", "source_id")}
+def _attach_scale(out: Dict[str, Any], w: Dict[str, Any], columns: List[Dict[str, Any]]) -> None:
+    """Tell the UI when stored numbers are in thousands/millions/billions (e.g. "Box Office (M)")."""
+    by_name = {c["name"]: c for c in columns}
+    if w["type"] == "kpi":
+        if w.get("format") == "percent" or w.get("kind") in ("count", "distinct", "most_common", "time_range"):
+            return
+        measures = [c for c in columns if c.get("semantic") == "measure"]
+        col = by_name.get(w.get("measure")) or next(
+            (c for c in measures if quote_ident(c["name"]) in (w.get("sql") or "")), None)
+        if (scale := unit_scale(col)) > 1:
+            out["scale"] = scale
+        return
+    enc = out.get("encoding")
+    if not isinstance(enc, dict):
+        return
+    enc = out["encoding"] = dict(enc)
+    if w["type"] == "scatter":
+        x_scale, y_scale = unit_scale(by_name.get(w.get("x"))), unit_scale(by_name.get(w.get("y")))
+    elif w["type"] == "histogram":
+        x_scale, y_scale = unit_scale(by_name.get(w.get("x"))), 1
+    else:
+        x_scale = 1
+        y_scale = 1 if w.get("agg") in ("count", "count_distinct") else unit_scale(by_name.get(w.get("y")))
+    if x_scale > 1:
+        enc["x_scale"] = x_scale
+    if y_scale > 1:
+        enc["scale"] = y_scale
+
+
+def render_widget(schema: str, w: Dict[str, Any], include_sql: bool = False,
+                  columns: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    hidden = ("source_id",) if include_sql else ("sql", "source_id")
+    out = {k: v for k, v in w.items() if k not in hidden}
     try:
         if w["type"] == "kpi":
             out["data"] = run_kpi(schema, w)
@@ -295,11 +374,19 @@ def render_widget(schema: str, w: Dict[str, Any]) -> Dict[str, Any]:
     except Exception as e:
         logger.warning(f"Widget {w.get('id')} failed: {e}")
         out["data"], out["error"] = None, "Could not load this widget"
+    if columns:
+        try:
+            _attach_scale(out, w, columns)
+        except Exception as e:  # never break a widget over a display hint
+            logger.warning(f"Scale hint for {w.get('id')} failed: {e}")
     return out
 
 
-def render_dashboard(schema: str, spec: Dict[str, Any]) -> List[Dict[str, Any]]:
+def render_dashboard(schema: str, spec: Dict[str, Any], include_sql: bool = False,
+                     columns: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
     """Run every widget's query (in parallel) and attach the data."""
-    widgets = spec.get("widgets", [])
+    # Re-arrange on every read so dashboards saved with an older layout still look right
+    widgets = [{**w, "layout": dict(w.get("layout") or {})} for w in spec.get("widgets", [])]
+    layout_widgets(widgets)
     with ThreadPoolExecutor(max_workers=6) as pool:
-        return list(pool.map(lambda w: render_widget(schema, w), widgets))
+        return list(pool.map(lambda w: render_widget(schema, w, include_sql, columns), widgets))

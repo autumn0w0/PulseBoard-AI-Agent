@@ -22,6 +22,7 @@ Chart widget spec:
 KPI widget spec (built in kpis.py):
     {"id": "k1", "type": "kpi", "title": "...", "sql": "...", "format": "currency"}
 """
+import re
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
@@ -42,6 +43,35 @@ DEFAULT_LAYOUT = {
     "line": {"w": 12, "h": 4},
     "area": {"w": 12, "h": 4},
 }
+
+
+_SCALE_WORDS = {"k": 1_000, "thousand": 1_000, "thousands": 1_000,
+                "m": 1_000_000, "mn": 1_000_000, "mm": 1_000_000, "mil": 1_000_000, "mio": 1_000_000,
+                "million": 1_000_000, "millions": 1_000_000,
+                "b": 1_000_000_000, "bn": 1_000_000_000, "billion": 1_000_000_000, "billions": 1_000_000_000}
+_LONG_SCALE_WORDS = ("thousands", "million", "millions", "billion", "billions")
+
+
+def unit_scale(col: Optional[Dict[str, Any]]) -> int:
+    """
+    How many units one stored value stands for: 1_000_000 for "Box Office (M)",
+    "box_office_m" (money column), "revenue_millions"; 1 when there's no such hint.
+    Single-letter suffixes only count on money columns ("distance_m" is metres).
+    """
+    if not col or col.get("unit_hint") == "percent":
+        return 1
+    orig = str(col.get("original_name") or "").lower()
+    m = re.search(r"[(\[]\s*[$€£₹]?\s*([a-z]+)\s*[)\]]", orig)  # "(M)", "($M)", "[bn]"
+    if m and m.group(1) in _SCALE_WORDS:
+        return _SCALE_WORDS[m.group(1)]
+    tokens = [t for t in re.split(r"[^a-z]+", f"{col.get('name', '')} {orig}".lower()) if t]
+    for t in tokens:
+        if t in _LONG_SCALE_WORDS or t.startswith("in_") and t[3:] in _LONG_SCALE_WORDS:
+            return _SCALE_WORDS[t]
+    name_tokens = [t for t in re.split(r"[^a-z]+", str(col.get("name", "")).lower()) if t]
+    if col.get("unit_hint") == "currency" and len(name_tokens) > 1 and name_tokens[-1] in _SCALE_WORDS:
+        return _SCALE_WORDS[name_tokens[-1]]
+    return 1
 
 
 class WidgetError(ValueError):

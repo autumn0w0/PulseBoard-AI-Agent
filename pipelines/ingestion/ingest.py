@@ -56,7 +56,8 @@ _GEO_HINTS = {
     "long": "longitude", "longitude": "longitude", "address": "address",
 }
 _MONEY_HINTS = ("price", "revenue", "sales", "profit", "cost", "amount", "income",
-                "salary", "budget", "gross", "spend", "fee", "total", "value")
+                "salary", "budget", "gross", "spend", "fee", "total", "value",
+                "box_office", "earnings", "payment", "expense", "margin", "balance", "usd", "inr", "eur")
 
 
 # integer columns with these words are amounts, even with few distinct values
