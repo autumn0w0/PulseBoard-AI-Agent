@@ -17,10 +17,18 @@ from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from helpers.database.pg_models import Dataset, Project, User
+from helpers.database.pg_models import ChatMessage, Dataset, Project, User
 from helpers.jobs import get_job, start_job
 from helpers.database.postgres import get_session, run_readonly_query
 from helpers.logger import get_logger
+from pipelines.analyst.agent import (
+    ChatError,
+    add_to_dashboard,
+    ask,
+    clear_messages,
+    list_messages,
+    suggested_questions,
+)
 from pipelines.dashboard.export import build_workbook
 from pipelines.dashboard.generator import generate_dashboard, layout_widgets, render_dashboard
 from pipelines.ingestion.ingest import (
@@ -61,6 +69,10 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+
+
+class ChatRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=1000)
 
 
 class ProjectCreateRequest(BaseModel):
@@ -232,6 +244,8 @@ def upload_data(project_id: uuid.UUID, file: UploadFile = File(...),
         )
         project.status = "uploaded"
         project.last_used_at = datetime.now(timezone.utc)
+        # old answers (and their SQL) were about the previous file
+        s.query(ChatMessage).filter(ChatMessage.project_id == project_id).delete()
 
     job = start_job(project_id, "dashboard", generate_dashboard_job) if generate_dashboard else None
     return {
@@ -360,3 +374,50 @@ def export_dashboard(project_id: uuid.UUID):
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{safe}_dashboard.xlsx"'},
     )
+
+
+# ---------------------------------------------------------------------------
+# Analyst chat
+# ---------------------------------------------------------------------------
+@router.post("/projects/{project_id}/chat", tags=["Chat"])
+def chat_ask(project_id: uuid.UUID, body: ChatRequest):
+    """
+    Ask the AI analyst a question about the project's data.
+
+    Returns the assistant message: `content` (answer text, **bold** for key numbers), `sql` it ran,
+    `widget` (kpi / chart / table in the same shape as dashboard widgets, with `data`) and
+    `follow_ups` (suggested next questions). The question and answer are saved to the history.
+    """
+    try:
+        message = ask(project_id, body.question)
+    except ChatError as e:
+        raise HTTPException(404 if "not found" in str(e).lower() else 400, str(e))
+    return {"status": "success", "message": message}
+
+
+@router.get("/projects/{project_id}/chat", tags=["Chat"])
+def chat_history(project_id: uuid.UUID, limit: int = Query(100, ge=1, le=500)):
+    """Conversation so far (oldest first) + starter questions for an empty chat."""
+    with get_session() as s:
+        project = _get_project(s, project_id)
+        columns = project.dataset.columns if project.dataset else []
+    return {"status": "success", "messages": list_messages(project_id, limit),
+            "suggestions": suggested_questions(columns) if columns else []}
+
+
+@router.delete("/projects/{project_id}/chat", tags=["Chat"])
+def chat_clear(project_id: uuid.UUID):
+    """Start a new conversation (deletes the history)."""
+    with get_session() as s:
+        _get_project(s, project_id)
+    return {"status": "success", "deleted": clear_messages(project_id)}
+
+
+@router.post("/projects/{project_id}/chat/{message_id}/add-to-dashboard", tags=["Chat"])
+def chat_add_to_dashboard(project_id: uuid.UUID, message_id: uuid.UUID):
+    """Pin the chart / KPI / table from an answer to the dashboard (creates one if needed)."""
+    try:
+        result = add_to_dashboard(project_id, message_id)
+    except ChatError as e:
+        raise HTTPException(404 if "not found" in str(e).lower() else 400, str(e))
+    return {"status": "success", **result}
