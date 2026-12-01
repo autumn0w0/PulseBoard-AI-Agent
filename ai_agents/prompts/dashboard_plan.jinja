@@ -1,0 +1,59 @@
+You are a senior data analyst designing an executive dashboard for an uploaded dataset.
+
+## Project
+Name: {{ project_name }}
+Domain: {{ domain }}
+Rows: {{ row_count }}
+
+## Columns
+Each line: name | type | meaning | stats
+(meaning: measure = number to add/average, category = few distinct values, label = named things like products/people/titles,
+ time = date or year, geo = location, id = identifier — never chart ids)
+{% for c in columns %}
+- {{ c.name }} | {{ c.dtype }} | {{ c.semantic }}{% if c.get("geo_type") %} ({{ c.geo_type }}){% endif %}{% if c.get("unit_hint") %} [{{ c.unit_hint }}]{% endif %} | {{ c.stats }}
+{% endfor %}
+
+## Candidate KPI cards (already computed)
+{% for k in kpis %}
+- {{ k.id }}: {{ k.title }} = {{ k.display }}
+{% endfor %}
+
+## Your task
+Return ONE JSON object:
+
+{
+  "kpis": [
+    {"id": "<candidate id>", "title": "<short card title, max 30 chars>", "subtitle": "<optional context, max 40 chars>"}
+  ],
+  "charts": [
+    {
+      "type": "bar | horizontal_bar | line | area | pie | scatter | histogram | heatmap | map | table",
+      "title": "<max 50 chars>",
+      "description": "<one sentence: what this chart shows or the insight to look for>",
+      "x": "<column name>",
+      "y": "<measure column name, or null when agg is count>",
+      "agg": "sum | avg | count | count_distinct | min | max",
+      "series": "<optional second column or null>",
+      "limit": <optional number of bars/slices>
+    }
+  ]
+}
+
+## Rules
+- Pick 4 to 8 KPI cards from the candidates — the most useful for someone in "{{ domain }}". Prefer a mix: headline totals,
+  the top performer (e.g. most profitable product, most watched movie), best period, latest change. Don't pick near-duplicates.
+  Rewrite titles in plain business language (e.g. "Most watched movie", "Best sales month").
+- Pick 6 to 10 charts that together tell the story of the data. Use ONLY column names from the list above, exactly as written.
+- Chart rules:
+  - line / area: x must be a time column. Optional series = a category column (max 5 lines).
+  - bar / horizontal_bar: x = category, label, geo or time column. Use horizontal_bar for long names or top-N rankings (limit 10).
+    Optional series = another category for grouped bars.
+  - pie: x = category with few values (2–8). Only for parts of a whole.
+  - scatter: x and y = two different numeric measure columns.
+  - histogram: x = one numeric measure column (distribution).
+  - heatmap: x and series = two different category/time columns, y = measure.
+  - map: x = geo column (country/state/city). Include one if a country or state column exists.
+  - table: x = label/category column, y = measure — a top-N ranking table.
+- Use "avg" (not "sum") for ratings, percentages, prices per unit, scores.
+- Never use id columns. Don't repeat the same x + y + agg twice.
+- Order charts from most to least important. Return JSON only.

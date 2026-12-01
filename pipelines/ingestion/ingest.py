@@ -59,6 +59,12 @@ _MONEY_HINTS = ("price", "revenue", "sales", "profit", "cost", "amount", "income
                 "salary", "budget", "gross", "spend", "fee", "total", "value")
 
 
+# integer columns with these words are amounts, even with few distinct values
+_MEASURE_HINTS = {"quantity", "qty", "units", "count", "num", "number", "items", "orders",
+                  "age", "runtime", "duration", "minutes", "hours", "days", "seconds",
+                  "views", "clicks", "visits", "stock", "inventory", "pages", "weight", "size"}
+
+
 class IngestionError(ValueError):
     """User-facing problem with the uploaded file."""
 
@@ -263,8 +269,12 @@ def detect_semantic(name: str, dtype: str, s: pd.Series, row_count: int,
         return {"semantic": "time"}
 
     is_id_name = name == "id" or name.endswith("_id") or bool(tokens & {"uuid", "sku"})
-    if is_id_name or (dtype in ("text", "integer") and row_count > 20 and distinct == row_count
-                      and dtype == "text" and s.dropna().astype(str).str.len().mean() < 40):
+    if not is_id_name and dtype == "text" and row_count > 20 and distinct == row_count:
+        # every value unique: codes like "ORD-00012" are ids, names like "The Dark Knight" are labels
+        txt = s.dropna().astype(str)
+        looks_like_code = (txt.str.contains(r"\d") & ~txt.str.contains(" ")).mean() > 0.8
+        is_id_name = looks_like_code and txt.str.len().mean() < 40
+    if is_id_name:
         return {"semantic": "id"}
 
     if dtype == "boolean":
@@ -274,7 +284,7 @@ def detect_semantic(name: str, dtype: str, s: pd.Series, row_count: int,
         if dtype == "integer" and tokens & {"year", "yr"}:
             return {"semantic": "time", "time_grain": "year"}
         if dtype == "integer" and distinct <= 12 and row_count >= 50 and \
-                not any(h in name for h in _MONEY_HINTS):
+                not any(h in name for h in _MONEY_HINTS) and not tokens & _MEASURE_HINTS:
             return {"semantic": "category"}  # e.g. rating 1-5, quarter 1-4
         out["semantic"] = "measure"
         if is_percent or tokens & {"pct", "percent", "percentage", "rate"}:

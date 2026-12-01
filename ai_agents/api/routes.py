@@ -1,5 +1,5 @@
 """
-PulseBoard API — users, projects, data upload (Postgres).
+PulseBoard API — users, projects, data upload, dashboards (Postgres).
 
 Endpoints are plain `def` (not async) on purpose: FastAPI runs them in a
 thread pool, so DB/pandas work doesn't block the event loop.
@@ -11,14 +11,18 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.orm.attributes import flag_modified
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from helpers.database.pg_models import Dataset, Project, User
+from helpers.jobs import get_job, start_job
 from helpers.database.postgres import get_session, run_readonly_query
 from helpers.logger import get_logger
+from pipelines.dashboard.export import build_workbook
+from pipelines.dashboard.generator import generate_dashboard, layout_widgets, render_dashboard
 from pipelines.ingestion.ingest import (
     MAX_UPLOAD_BYTES,
     IngestionError,
@@ -86,6 +90,7 @@ def project_out(p: Project) -> Dict[str, Any]:
         "status": p.status,
         "created_at": _iso(p.created_at),
         "last_used_at": _iso(p.last_used_at),
+        "has_dashboard": p.dashboard is not None,
         "dataset": None if ds is None else {
             "filename": ds.filename,
             "row_count": ds.row_count,
@@ -197,11 +202,13 @@ def delete_project(project_id: uuid.UUID):
 # Data upload
 # ---------------------------------------------------------------------------
 @router.post("/projects/{project_id}/upload", tags=["Data"])
-def upload_data(project_id: uuid.UUID, file: UploadFile = File(...)):
+def upload_data(project_id: uuid.UUID, file: UploadFile = File(...),
+                generate_dashboard: bool = Query(True, description="Start building the dashboard right away")):
     """
     Upload CSV / TSV / Excel / JSON. Replaces any previous data in the project.
     Detects column types, stores the data as a real Postgres table and returns
-    the column profile + first rows.
+    the column profile + first rows. By default also starts dashboard generation
+    in the background — poll `GET /api/jobs/{job_id}`.
     """
     contents = file.file.read(MAX_UPLOAD_BYTES + 1)
     with get_session() as s:
@@ -226,12 +233,14 @@ def upload_data(project_id: uuid.UUID, file: UploadFile = File(...)):
         project.status = "uploaded"
         project.last_used_at = datetime.now(timezone.utc)
 
+    job = start_job(project_id, "dashboard", generate_dashboard_job) if generate_dashboard else None
     return {
         "status": "success",
         "project_id": str(project_id),
         "row_count": result["row_count"],
         "columns": result["columns"],
         "preview": result["preview"],
+        "job": job,
     }
 
 
@@ -250,3 +259,101 @@ def get_dataset(project_id: uuid.UUID, preview_rows: int = 20):
     preview = run_readonly_query(schema, "SELECT * FROM data LIMIT :n",
                                  {"n": max(1, min(preview_rows, 200))})
     return {"status": "success", "project_id": str(project_id), **info, "preview": preview}
+
+
+# ---------------------------------------------------------------------------
+# Dashboard
+# ---------------------------------------------------------------------------
+def generate_dashboard_job(project_id, progress):
+    generate_dashboard(project_id, progress)
+
+
+@router.post("/projects/{project_id}/dashboard/generate", tags=["Dashboard"], status_code=202)
+def regenerate_dashboard(project_id: uuid.UUID):
+    """(Re)build the dashboard in the background. Poll `GET /api/jobs/{job_id}`."""
+    with get_session() as s:
+        project = _get_project(s, project_id)
+        if not project.dataset:
+            raise HTTPException(400, "Upload data before generating a dashboard")
+    return {"status": "accepted", "job": start_job(project_id, "dashboard", generate_dashboard_job)}
+
+
+@router.get("/jobs/{job_id}", tags=["Dashboard"])
+def job_status(job_id: uuid.UUID):
+    """Progress of a background job: status = queued | running | done | failed, progress 0-100."""
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    return {"status": "success", "job": job}
+
+
+def _load_dashboard(project_id: uuid.UUID):
+    with get_session() as s:
+        project = _get_project(s, project_id)
+        if not project.dashboard:
+            raise HTTPException(404, "No dashboard yet — upload data or call /dashboard/generate")
+        project.last_used_at = datetime.now(timezone.utc)
+        ds = project.dataset
+        return (
+            {"name": project.name, "domain": project.domain, "schema_name": project.schema_name,
+             "status": project.status},
+            {"filename": ds.filename, "row_count": ds.row_count, "columns": ds.columns} if ds else None,
+            project.dashboard.spec,
+        )
+
+
+@router.get("/projects/{project_id}/dashboard", tags=["Dashboard"])
+def get_dashboard(project_id: uuid.UUID):
+    """
+    The dashboard with live data for every widget.
+
+    Widget types: kpi, bar, horizontal_bar, line, area, pie, scatter, histogram, heatmap, map, table.
+    Each widget has `layout` {x, y, w, h} on a 12-column grid, `encoding` (how to draw it) and `data`
+    ({columns, rows} for charts; {value, label, previous, change_pct} for KPIs).
+    """
+    project, dataset, spec = _load_dashboard(project_id)
+    widgets = render_dashboard(project["schema_name"], spec)
+    return {
+        "status": "success",
+        "project_id": str(project_id),
+        "project_name": project["name"],
+        "generated_at": spec.get("generated_at"),
+        "generated_by": spec.get("generated_by"),
+        "dataset": {"filename": dataset["filename"], "row_count": dataset["row_count"]} if dataset else None,
+        "widgets": widgets,
+    }
+
+
+@router.delete("/projects/{project_id}/dashboard/widgets/{widget_id}", tags=["Dashboard"])
+def delete_widget(project_id: uuid.UUID, widget_id: str):
+    """Remove one widget; the rest re-flow in the grid."""
+    with get_session() as s:
+        project = _get_project(s, project_id)
+        if not project.dashboard:
+            raise HTTPException(404, "No dashboard yet")
+        spec = dict(project.dashboard.spec)
+        widgets = [w for w in spec.get("widgets", []) if w.get("id") != widget_id]
+        if len(widgets) == len(spec.get("widgets", [])):
+            raise HTTPException(404, "Widget not found")
+        for w in widgets:
+            w.get("layout", {}).pop("x", None)
+            w.get("layout", {}).pop("y", None)
+        layout_widgets(widgets)
+        spec["widgets"] = widgets
+        project.dashboard.spec = spec
+        flag_modified(project.dashboard, "spec")
+    return {"status": "success", "deleted": widget_id, "remaining": len(widgets)}
+
+
+@router.get("/projects/{project_id}/dashboard/export", tags=["Dashboard"])
+def export_dashboard(project_id: uuid.UUID):
+    """Download the dashboard as Excel: Summary (KPIs) + one sheet per chart + the data."""
+    project, dataset, spec = _load_dashboard(project_id)
+    widgets = render_dashboard(project["schema_name"], spec)
+    content = build_workbook(project, dataset, widgets)
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", project["name"]).strip("_") or "dashboard"
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{safe}_dashboard.xlsx"'},
+    )

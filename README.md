@@ -68,6 +68,8 @@ helpers/
   llm/call_llm.py      call_llm(), call_llm_json(), get_embedding()  ← ALL LLM calls go here
   llm/config.yml       models: primary gemini-3.5-flash-lite, fallback cohere command-a-03-2025
 pipelines/ingestion/   file → typed Postgres table + column profile
+pipelines/dashboard/   KPI candidates, chart compiler, generator, Excel export
+helpers/jobs.py        background jobs with progress
 migrations/            Alembic migrations
 docs/ROADMAP.md        product plan
 ```
@@ -90,7 +92,36 @@ docs/ROADMAP.md        product plan
 | GET / DELETE | `/api/projects/{project_id}` | get / delete project (deletes its data) |
 | POST | `/api/projects/{project_id}/upload` | upload CSV, TSV, Excel or JSON (≤ 50 MB) |
 | GET | `/api/projects/{project_id}/dataset` | column profile + preview rows |
+| POST | `/api/projects/{project_id}/dashboard/generate` | (re)build dashboard in background → `job` |
+| GET | `/api/jobs/{job_id}` | job progress: `status` queued/running/done/failed, `progress` 0-100, `step` |
+| GET | `/api/projects/{project_id}/dashboard` | dashboard widgets with live data |
+| DELETE | `/api/projects/{project_id}/dashboard/widgets/{widget_id}` | remove a widget |
+| GET | `/api/projects/{project_id}/dashboard/export` | download as Excel |
 | GET | `/health` | API + database status |
+
+## Dashboards
+
+Upload a file → a dashboard is generated automatically in the background
+(the upload response contains a `job`; poll `GET /api/jobs/{job_id}` until `status` is `done`).
+
+How it's built (`pipelines/dashboard/`):
+
+1. **KPI candidates** (`kpis.py`) — computed from the column profile, no AI: totals, averages, counts,
+   top / lowest item (e.g. most watched movie), most common value, best period, latest period vs previous (% change).
+2. **Plan** (`generator.py` + `ai_agents/prompts/dashboard_plan.jinja`) — one Gemini call picks 4-8 KPI cards and
+   6-10 charts as JSON (type, columns, aggregation). It never writes SQL.
+3. **Compile + validate** (`widgets.py`) — each chart spec is turned into SQL using only real column names,
+   run read-only, and dropped if invalid or empty. If Gemini fails, a rule-based plan is used — a dashboard is always produced.
+4. **Layout** — 12-column grid; KPI cards `w=3,h=1`, charts `w=6,h=4`, line/area/table `w=12`, map `w=12,h=5`.
+
+Widget types: `kpi`, `bar`, `horizontal_bar`, `line`, `area`, `pie`, `scatter`, `histogram`, `heatmap`, `map`, `table`.
+Each widget in `GET /dashboard` has `layout` {x,y,w,h}, `encoding` (which columns to draw, labels, number format,
+time grain) and `data` — `{columns, rows}` for charts, `{value, label, previous, change_pct}` for KPIs.
+
+Excel export (`export.py`): **Summary** sheet (all KPIs), **one sheet per chart** (data + native Excel chart for
+bar/line/area/pie), **Data** sheet (first 100,000 rows).
+
+Background jobs run in a thread pool in the API process (`helpers/jobs.py`); progress is stored in the `jobs` table.
 
 ## LLM layer
 
