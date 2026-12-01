@@ -14,7 +14,6 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import select
-from sqlalchemy.orm.attributes import flag_modified
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from helpers.database.pg_models import ChatMessage, Dataset, Project, User
@@ -29,8 +28,9 @@ from pipelines.analyst.agent import (
     list_messages,
     suggested_questions,
 )
+from pipelines.dashboard.editor import PALETTES, EditError, apply_ops, palette_colors
 from pipelines.dashboard.export import build_workbook
-from pipelines.dashboard.generator import generate_dashboard, layout_widgets, render_dashboard
+from pipelines.dashboard.generator import generate_dashboard, render_dashboard
 from pipelines.ingestion.ingest import (
     MAX_UPLOAD_BYTES,
     IngestionError,
@@ -73,6 +73,10 @@ class LoginRequest(BaseModel):
 
 class ChatRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=1000)
+
+
+class DashboardEditRequest(BaseModel):
+    ops: list[Dict[str, Any]] = Field(..., min_length=1, max_length=20)
 
 
 class ProjectCreateRequest(BaseModel):
@@ -338,28 +342,53 @@ def get_dashboard(project_id: uuid.UUID,
         "dataset": {"filename": dataset["filename"], "row_count": dataset["row_count"]} if dataset else None,
         "widgets": widgets,
         "skipped": spec.get("skipped", []),  # charts the AI suggested that were rejected, and why
+        "theme": {"palette": (spec.get("theme") or {}).get("palette") or "default", "colors": palette_colors(spec)},
+        "palettes": PALETTES,
+        "layout_mode": spec.get("layout_mode") or "auto",
+        "can_undo": bool(spec.get("undo")),
     }
+
+
+def _edit(project_id: uuid.UUID, ops):
+    try:
+        return apply_ops(project_id, ops)
+    except EditError as e:
+        raise HTTPException(404 if "not found" in str(e).lower() else 400, str(e))
 
 
 @router.delete("/projects/{project_id}/dashboard/widgets/{widget_id}", tags=["Dashboard"])
 def delete_widget(project_id: uuid.UUID, widget_id: str):
-    """Remove one widget; the rest re-flow in the grid."""
+    """Remove one widget; the rest re-flow in the grid. Can be undone."""
     with get_session() as s:
-        project = _get_project(s, project_id)
-        if not project.dashboard:
-            raise HTTPException(404, "No dashboard yet")
-        spec = dict(project.dashboard.spec)
-        widgets = [w for w in spec.get("widgets", []) if w.get("id") != widget_id]
-        if len(widgets) == len(spec.get("widgets", [])):
-            raise HTTPException(404, "Widget not found")
-        for w in widgets:
-            w.get("layout", {}).pop("x", None)
-            w.get("layout", {}).pop("y", None)
-        layout_widgets(widgets)
-        spec["widgets"] = widgets
-        project.dashboard.spec = spec
-        flag_modified(project.dashboard, "spec")
-    return {"status": "success", "deleted": widget_id, "remaining": len(widgets)}
+        _get_project(s, project_id)
+    result = _edit(project_id, [{"op": "remove", "widget": widget_id}])
+    return {"status": "success", "deleted": widget_id, **result}
+
+
+@router.post("/projects/{project_id}/dashboard/edit", tags=["Dashboard"])
+def edit_dashboard(project_id: uuid.UUID, body: DashboardEditRequest):
+    """
+    Personalise the dashboard. `ops` are applied together (all or nothing) as one undo step:
+
+    - `{"op": "set_type", "widget": "w3", "type": "pie"}` — see each widget's `alt_types`
+    - `{"op": "set_color", "widget": "w3", "color": "#10b981" | "green" | null}`
+    - `{"op": "set_palette", "palette": "ocean"}` — one of `palettes` in GET /dashboard
+    - `{"op": "rename", "widget": "w3", "title": "..."}`
+    - `{"op": "move", "widget": "w3", "to": "top|bottom|up|down"}` or `"before"/"after": "w1"`
+    - `{"op": "resize", "widget": "w3", "width": "small|medium|large|full" or 3-12}`
+    - `{"op": "remove", "widget": "w3"}`
+    """
+    with get_session() as s:
+        _get_project(s, project_id)
+    return {"status": "success", **_edit(project_id, body.ops)}
+
+
+@router.post("/projects/{project_id}/dashboard/undo", tags=["Dashboard"])
+def undo_dashboard(project_id: uuid.UUID):
+    """Undo the last dashboard edit (up to 10 steps back)."""
+    with get_session() as s:
+        _get_project(s, project_id)
+    return {"status": "success", **_edit(project_id, [{"op": "undo"}])}
 
 
 @router.get("/projects/{project_id}/dashboard/export", tags=["Dashboard"])

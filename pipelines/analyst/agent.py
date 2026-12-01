@@ -1,5 +1,6 @@
 """
-Analyst chat bot: question → SQL → result → answer (+ chart / table / KPI).
+Analyst chat bot: question → SQL → result → answer (+ chart / table / KPI),
+or a dashboard edit ("make the type chart a pie", "move it to the top", "use green").
 
     question ─► plan (LLM, JSON: sql + visual) ─► sql_guard ─► run_readonly_query
                     ▲                                              │
@@ -9,11 +10,16 @@ Analyst chat bot: question → SQL → result → answer (+ chart / table / KPI)
                                                                    ▼
                                        answer (LLM, JSON: text + follow-up questions)
 
+The planner returns kind = query | edit | reply. "edit" carries editor ops
+(pipelines/dashboard/editor.py) that are applied to the saved dashboard; a rejected
+edit is fed back like a failed query.
+
 Every assistant message is stored in chat_messages with a payload:
-    {"sql", "widget", "follow_ups", "error"}
+    {"sql", "widget", "follow_ups", "error", "edit": {"changes", "ops"}}
 `widget` is a dashboard widget (type, title, sql, encoding, data), so the UI draws it
 with the same components and "Add to dashboard" just appends it to the spec.
 """
+import copy
 import re
 import time
 import uuid
@@ -27,7 +33,8 @@ from helpers.database.postgres import get_session, run_readonly_query
 from helpers.llm.call_llm import call_llm_json
 from helpers.logger import get_logger
 from pipelines.analyst.sql_guard import UnsafeSQL, check_sql
-from pipelines.dashboard.generator import _column_stats, layout_widgets
+from pipelines.dashboard.editor import PALETTES, UNDO_LIMIT, EditError, apply_ops, arrange, describe_for_llm
+from pipelines.dashboard.generator import _column_stats
 from pipelines.dashboard.widgets import DEFAULT_LAYOUT, to_json_value, unit_scale
 
 logger = get_logger(__name__)
@@ -66,6 +73,7 @@ def _load_project(project_id: uuid.UUID) -> Dict[str, Any]:
             "id": project.id, "name": project.name, "domain": project.domain,
             "schema": project.schema_name, "row_count": project.dataset.row_count,
             "columns": project.dataset.columns,
+            "dashboard": project.dashboard.spec if project.dashboard else None,
         }
 
 
@@ -104,6 +112,10 @@ def _history(project_id: uuid.UUID) -> List[Dict[str, str]]:
         content = m.content
         if m.role == "assistant" and m.payload and m.payload.get("sql"):
             content += f"\n(SQL used: {m.payload['sql']})"
+        if m.role == "assistant" and m.payload and m.payload.get("added_widget_id"):
+            content += f"\n(This answer was added to the dashboard as widget {m.payload['added_widget_id']})"
+        if m.role == "assistant" and m.payload and (m.payload.get("edit") or {}).get("ops"):
+            content += f"\n(Dashboard edit applied: {m.payload['edit']['ops']})"
         out.append({"role": m.role, "content": content})
     # history must start with a user turn for some providers
     while out and out[0]["role"] != "user":
@@ -115,7 +127,14 @@ def _history(project_id: uuid.UUID) -> List[Dict[str, str]]:
 # LLM steps
 # ---------------------------------------------------------------------------
 def _plan(ctx: Dict[str, Any], question: str, history: List[Dict[str, str]],
-          sample: str, error: Optional[str] = None, previous_sql: Optional[str] = None) -> Dict[str, Any]:
+          sample: str, error: Optional[str] = None, previous_sql: Optional[str] = None,
+          previous_ops: Optional[Any] = None) -> Dict[str, Any]:
+    dashboard = None
+    if ctx.get("dashboard"):
+        try:
+            dashboard = describe_for_llm(ctx["dashboard"], ctx["columns"])
+        except Exception as e:  # never block a question on the dashboard summary
+            logger.warning(f"Dashboard summary failed: {e}")
     plan = call_llm_json(
         "analyst_sql.jinja",
         message_history=history,
@@ -123,7 +142,11 @@ def _plan(ctx: Dict[str, Any], question: str, history: List[Dict[str, str]],
             "project_name": ctx["name"], "domain": ctx["domain"], "row_count": ctx["row_count"],
             "columns": [{**c, "stats": _column_stats(c)} for c in ctx["columns"]],
             "sample": sample, "question": question,
-            "error": error, "previous_sql": previous_sql,
+            "error": error, "previous_sql": previous_sql, "previous_ops": previous_ops,
+            "dashboard": dashboard,
+            "theme": ((ctx.get("dashboard") or {}).get("theme") or {}).get("palette") or "default",
+            "palettes": list(PALETTES),
+            "can_undo": bool((ctx.get("dashboard") or {}).get("undo")),
         },
     )
     if isinstance(plan, list) and plan and isinstance(plan[0], dict):
@@ -303,12 +326,32 @@ def _q(name: str) -> str:
 # ---------------------------------------------------------------------------
 def _run_with_retries(ctx: Dict[str, Any], question: str, history: List[Dict[str, str]]
                       ) -> Tuple[Dict[str, Any], Optional[str], Optional[Dict[str, Any]], Optional[str]]:
-    """Returns (plan, sql, result, error). sql/result are None for plain replies or when every try failed."""
+    """
+    Returns (plan, sql, result, error). sql/result are None for plain replies, edits, or when
+    every try failed. For an applied edit, plan["applied"] = {"changes", "ops"}.
+    """
     sample = _sample_rows(ctx["schema"], ctx["columns"])
-    error = sql = None
+    error = sql = ops = None
     plan: Dict[str, Any] = {}
     for attempt in range(1, MAX_SQL_ATTEMPTS + 1):
-        plan = _plan(ctx, question, history, sample, error=error, previous_sql=sql)
+        plan = _plan(ctx, question, history, sample, error=error, previous_sql=sql, previous_ops=ops)
+        if plan.get("kind") == "edit":
+            ops, sql = plan.get("ops"), None
+            if isinstance(ops, dict):
+                ops = [ops]
+            try:
+                if not ctx.get("dashboard"):
+                    raise EditError("There's no dashboard yet — upload data to build one first")
+                done = apply_ops(ctx["id"], ops if isinstance(ops, list) else [])
+                plan["applied"] = {"changes": done["changes"], "ops": ops}
+                return plan, None, None, None
+            except EditError as e:
+                error = f"Edit rejected: {e}"
+                if "no dashboard" in str(e).lower() or "nothing to undo" in str(e).lower():
+                    break
+            logger.warning(f"Dashboard edit attempt {attempt} failed: {error}")
+            continue
+        ops = None
         if plan.get("kind") == "reply" or (not plan.get("sql") and plan.get("reply")):
             return plan, None, None, None
         sql = str(plan.get("sql") or "")
@@ -349,7 +392,16 @@ def ask(project_id: uuid.UUID, question: str) -> Dict[str, Any]:
     payload: Dict[str, Any] = {"sql": None, "widget": None, "follow_ups": [], "error": None}
     try:
         plan, sql, result, error = _run_with_retries(ctx, question, history)
-        if sql is None and error is None:
+        if plan.get("applied"):
+            changes = plan["applied"]["changes"]
+            content = (changes[0] + "." if len(changes) == 1
+                       else "Done:\n" + "\n".join(f"- {c}" for c in changes))
+            payload["edit"] = plan["applied"]
+        elif plan.get("kind") == "edit":
+            reason = (error or "").removeprefix("Edit rejected: ")
+            content = f"Sorry — I couldn't change the dashboard. {reason}".strip()
+            payload["error"] = error
+        elif sql is None and error is None:
             content = str(plan.get("reply") or "Could you rephrase that as a question about your data?")
         elif result is None:
             content = ("Sorry — I couldn't build a working query for that. "
@@ -384,6 +436,7 @@ def message_out(m: ChatMessage) -> Dict[str, Any]:
         "sql": payload.get("sql"), "widget": payload.get("widget"),
         "follow_ups": payload.get("follow_ups") or [], "error": payload.get("error"),
         "added_widget_id": payload.get("added_widget_id"),
+        "edit": {"changes": payload["edit"]["changes"]} if payload.get("edit") else None,
     }
 
 
@@ -424,13 +477,12 @@ def add_to_dashboard(project_id: uuid.UUID, message_id: uuid.UUID) -> Dict[str, 
                 "widgets": [], "generated_by": "chat",
                 "generated_at": datetime.now().astimezone().isoformat(), "skipped": [],
             })
-        spec = dict(project.dashboard.spec or {})
-        widgets = [dict(x) for x in spec.get("widgets", [])]
-        widgets.append(widget)
-        for x in widgets:
-            x["layout"] = {k: v for k, v in (x.get("layout") or {}).items() if k in ("w", "h")}
-        layout_widgets(widgets)
-        spec["widgets"] = widgets
+        old_spec = project.dashboard.spec or {}
+        spec = copy.deepcopy(old_spec)
+        before = {k: v for k, v in copy.deepcopy(old_spec).items() if k != "undo"}
+        spec["widgets"] = spec.get("widgets", []) + [widget]
+        arrange(spec)
+        spec["undo"] = (list(old_spec.get("undo") or []) + [before])[-UNDO_LIMIT:]
         project.dashboard.spec = spec
         if project.status in ("uploaded", "empty"):
             project.status = "ready"

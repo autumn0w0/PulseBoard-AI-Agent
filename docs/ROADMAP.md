@@ -32,6 +32,7 @@
 
 ## Phases
 1. Backend core: ✅ Postgres + upload → project schema, ✅ Mongo/Weaviate removed, ✅ google-genai, ✅ dashboard generator (KPI engine + chart compiler + Gemini plan + rules fallback), ✅ background jobs, ✅ Excel export.
-2. Analyst bot v2 (text-to-SQL).
-3. Frontend (Next.js) in PulseBoard-UI.
-4. Auth, secrets cleanup, tests, Langfuse tracing.
+2. ✅ Analyst bot v2 (text-to-SQL).
+3. ✅ Frontend (React + Vite) in PulseBoard-UI.
+4. ✅ Personalisation: change chart type / colour / theme / size / position / title, remove, undo — from the widget menu, drag & drop, or by asking the chat ("make the type chart a pie"). `pipelines/dashboard/editor.py`, `POST /api/projects/{id}/dashboard/edit`, `/undo`.
+5. Auth, secrets cleanup, tests, Langfuse tracing.

@@ -320,6 +320,9 @@ def generate_dashboard(project_id, progress: Optional[ProgressFn] = None) -> Dic
             logger.info(f"Project {project_id} was deleted during generation; dashboard discarded")
             return spec
         if project.dashboard:
+            theme = (project.dashboard.spec or {}).get("theme")
+            if theme:  # keep the user's colour theme across regenerations
+                spec["theme"] = theme
             project.dashboard.spec = spec
         else:
             project.dashboard = Dashboard(spec=spec)
@@ -376,6 +379,12 @@ def render_widget(schema: str, w: Dict[str, Any], include_sql: bool = False,
         out["data"], out["error"] = None, "Could not load this widget"
     if columns:
         try:
+            from pipelines.dashboard.editor import compatible_types
+            data = out.get("data")
+            out["alt_types"] = compatible_types(w, columns, data.get("columns") if isinstance(data, dict) else None)
+        except Exception as e:
+            logger.warning(f"Type options for {w.get('id')} failed: {e}")
+        try:
             _attach_scale(out, w, columns)
         except Exception as e:  # never break a widget over a display hint
             logger.warning(f"Scale hint for {w.get('id')} failed: {e}")
@@ -386,7 +395,9 @@ def render_dashboard(schema: str, spec: Dict[str, Any], include_sql: bool = Fals
                      columns: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
     """Run every widget's query (in parallel) and attach the data."""
     # Re-arrange on every read so dashboards saved with an older layout still look right
+    from pipelines.dashboard.editor import arrange  # editor imports this module
+
     widgets = [{**w, "layout": dict(w.get("layout") or {})} for w in spec.get("widgets", [])]
-    layout_widgets(widgets)
+    arrange({**spec, "widgets": widgets})
     with ThreadPoolExecutor(max_workers=6) as pool:
         return list(pool.map(lambda w: render_widget(schema, w, include_sql, columns), widgets))
