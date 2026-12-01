@@ -1,0 +1,72 @@
+# PulseBoard local infrastructure
+# Everything is grouped under one Docker Compose project: "pulseboard"
+#
+#   docker compose up -d        # start all
+#   docker compose ps           # status
+#   docker compose down         # stop (data kept in volumes)
+#
+# Host ports and credentials come from .env (same file the backend uses).
+# Ports are chosen so they do not clash with the threadline or langfuse stacks
+# (those use 27018, 8080, 50051, 6379, 6380, 5432, 3000-3031, 8123, 9000, 9090).
+
+name: pulseboard
+
+services:
+  mongo:
+    image: mongo:8.0
+    container_name: pulseboard-mongo
+    restart: unless-stopped
+    ports:
+      - "${MONGODB_PORT:-27020}:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGODB_USERNAME:-admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGODB_PASSWORD:-pulsebord}
+      MONGO_INITDB_DATABASE: ${MONGODB_DATABASE:-datatodashboard}
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  weaviate:
+    image: semitechnologies/weaviate:1.27.0
+    container_name: pulseboard-weaviate
+    restart: unless-stopped
+    ports:
+      - "${WEAVIATE_PORT:-8090}:8080"        # HTTP API
+      - "${WEAVIATE_GRPC_PORT:-50060}:50051" # gRPC
+    environment:
+      QUERY_DEFAULTS_LIMIT: 25
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
+      PERSISTENCE_DATA_PATH: /var/lib/weaviate
+      DEFAULT_VECTORIZER_MODULE: "none"
+      ENABLE_MODULES: "text2vec-google"
+      CLUSTER_HOSTNAME: node1
+    volumes:
+      - weaviate_data:/var/lib/weaviate
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/v1/.well-known/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: pulseboard-redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6390}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  mongo_data:
+  weaviate_data:
+  redis_data:

@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 sys.path.append("../../")
 from helpers.database.connection_to_db import connect_to_mongodb
 from helpers.database.connect_to_weaviate import connect_to_weaviatedb
-from helpers.llm.call_llm import call_llm
+from helpers.llm.call_llm import call_llm, get_embedding
 from helpers.logger import get_logger
 
 # Load environment variables
@@ -139,121 +139,19 @@ class RAGPipeline:
         class_name = class_name[0].upper() + class_name[1:]
         return class_name
     
-    def _get_query_vector_gemini(self, query: str) -> Optional[List[float]]:
-        """
-        Generate embedding vector using Gemini.
-        
-        Args:
-            query: User's search query
-            
-        Returns:
-            Embedding vector or None if generation fails
-        """
-        try:
-            import google.generativeai as genai
-            import os
-            
-            # Configure Gemini
-            api_key = os.getenv("GEMINI_API_KEY")
-            if not api_key:
-                logger.warning("GEMINI_API_KEY not found in environment variables")
-                return None
-            
-            genai.configure(api_key=api_key)
-            
-            # Generate embedding using Gemini
-            result = genai.embed_content(
-                model="models/embedding-001",
-                content=query,
-                task_type="retrieval_query"
-            )
-            
-            vector = result['embedding']
-            logger.info(f"Generated query vector with {len(vector)} dimensions using Gemini")
-            return vector
-            
-        except ImportError:
-            logger.warning("google-generativeai not installed")
-            return None
-        except Exception as e:
-            logger.warning(f"Error generating query vector with Gemini: {e}")
-            return None
-    
-    def _get_query_vector_cohere(self, query: str) -> Optional[List[float]]:
-        """
-        Generate embedding vector using Cohere.
-        
-        Args:
-            query: User's search query
-            
-        Returns:
-            Embedding vector or None if generation fails
-        """
-        try:
-            import cohere
-            import os
-            
-            # Configure Cohere
-            api_key = os.getenv("COHERE_API_KEY")
-            if not api_key:
-                logger.error("COHERE_API_KEY not found in environment variables")
-                return None
-            
-            co = cohere.Client(api_key)
-            
-            # Generate embedding using Cohere (768 dimensions to match Gemini)
-            response = co.embed(
-                texts=[query],
-                model="embed-english-light-v3.0",  # 384D model
-                input_type="search_query",
-                embedding_types=["float"]
-            )
-            
-            vector = response.embeddings.float_[0]
-            
-            # Pad to 768 dimensions if needed (to match Gemini's 768D)
-            if len(vector) < 768:
-                vector = vector + [0.0] * (768 - len(vector))
-                logger.info(f"Padded Cohere vector from {len(response.embeddings.float_[0])} to 768 dimensions")
-            elif len(vector) > 768:
-                vector = vector[:768]
-                logger.info(f"Truncated Cohere vector from {len(response.embeddings.float_[0])} to 768 dimensions")
-            
-            logger.info(f"Generated query vector with {len(vector)} dimensions using Cohere")
-            return vector
-            
-        except ImportError:
-            logger.error("cohere not installed. Run: pip install cohere")
-            return None
-        except Exception as e:
-            logger.error(f"Error generating query vector with Cohere: {e}")
-            return None
-    
     def _get_query_vector(self, query: str) -> Optional[List[float]]:
         """
-        Generate embedding vector for the query.
-        Tries Gemini first, falls back to Cohere if Gemini fails.
-        
-        Args:
-            query: User's search query
-            
-        Returns:
-            Embedding vector or None if all methods fail
+        Embed the user query with the same model used at indexing time
+        (helpers.llm.call_llm.get_embedding).
         """
-        # Try Gemini first
-        vector = self._get_query_vector_gemini(query)
-        if vector is not None:
+        try:
+            vector = get_embedding(query, task_type="retrieval_query")
+            logger.info(f"Generated query vector with {len(vector)} dimensions")
             return vector
-        
-        # Fallback to Cohere
-        logger.info("Falling back to Cohere for embedding generation")
-        vector = self._get_query_vector_cohere(query)
-        if vector is not None:
-            return vector
-        
-        logger.error("Failed to generate query vector with both Gemini and Cohere")
-        return None
-    
+        except Exception as e:
+            logger.error(f"Failed to generate query vector: {e}")
+            return None
+
     def _is_counting_query(self, query: str) -> bool:
         """
         Detect if query is asking for count/number/overview of attributes.

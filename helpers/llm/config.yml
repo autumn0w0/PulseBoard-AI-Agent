@@ -31,11 +31,8 @@ togetheraiConfig:
   response_format: "json_object"
   endpoint: "https://api.together.xyz"
 
-# RAG Configuration (for LangChain)
-rag:
-  embedding_model: "text-embedding-ada-002"
-  embedding_dimension: 1536
-  chunk_size: 1000
-  chunk_overlap: 200
-  retrieval_top_k: 5
-  similarity_threshold: 0.7
+# Embeddings — used for BOTH indexing (vectorization) and querying (RAG nodes)
+embedding:
+  modelType: "gemini"
+  modelName: "models/text-embedding-004"
+  dimension: 768

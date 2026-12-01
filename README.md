@@ -45,44 +45,41 @@ cd backend
 pip install -r requirements.txt
 ```
 
-### 3. Start MongoDB
-
-Navigate to the MongoDB setup directory and start the container:
+### 3. Create your `.env`
 
 ```bash
-cd setup/mongo
-docker-compose up -d
+cp env.example .env
 ```
 
-Verify MongoDB is running:
-```bash
-docker ps
-```
+### 4. Start the infrastructure (MongoDB, Weaviate, Redis)
 
-You should see a container named `mongo` running on port `27017`.
+All services live in one Docker Compose project called **pulseboard**, so they show up grouped together in Docker Desktop.
 
-### 4. Start Weaviate
-
-Navigate to the Weaviate setup directory and start the container:
+From the repo root:
 
 ```bash
-cd setup/weaviate
-docker-compose up -d
+docker compose up -d
+docker compose ps
 ```
 
-Verify Weaviate is running:
-```bash
-docker ps
-```
+You should see:
 
-You should see a container named `weaviate` running on ports `8080` and `50051`.
+| Container | Host port |
+|---|---|
+| `pulseboard-mongo` | 27020 |
+| `pulseboard-weaviate` | 8090 (HTTP), 50060 (gRPC) |
+| `pulseboard-redis` | 6390 |
+
+Ports and Mongo credentials are read from `.env` (`MONGODB_PORT`, `WEAVIATE_PORT`, `WEAVIATE_GRPC_PORT`, `REDIS_PORT`, `MONGODB_USERNAME`, `MONGODB_PASSWORD`), so the backend and the containers always agree.
+
+Stop everything with `docker compose down` (data is kept in volumes; add `-v` to wipe it).
 
 ### 5. Connect to MongoDB
 
 Open MongoDB Compass and connect using this connection string:
 
 ```
-mongodb://admin:pulsebord@localhost:27017/datatodashboard?authSource=admin&authMechanism=SCRAM-SHA-256
+mongodb://admin:pulsebord@localhost:27020/datatodashboard?authSource=admin&authMechanism=SCRAM-SHA-256
 ```
 
 ---
@@ -98,7 +95,7 @@ If you see an "Authentication Failed" error in MongoDB Compass, follow these ste
 Open a new terminal and connect using the MongoDB shell:
 
 ```bash
-mongosh "mongodb://admin:pulsebord@localhost:27017/admin"
+mongosh "mongodb://admin:pulsebord@localhost:27020/admin"
 ```
 
 #### Step 2: Create Admin User (if needed)
@@ -119,7 +116,7 @@ db.createUser({
 Now try connecting again with MongoDB Compass using the connection string:
 
 ```
-mongodb://admin:pulsebord@localhost:27017/datatodashboard?authSource=admin&authMechanism=SCRAM-SHA-256
+mongodb://admin:pulsebord@localhost:27020/datatodashboard?authSource=admin&authMechanism=SCRAM-SHA-256
 ```
 
 ---

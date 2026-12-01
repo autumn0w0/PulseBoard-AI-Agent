@@ -6,7 +6,9 @@ from typing import Dict, Any, Union, Optional
 import sys
 
 sys.path.insert(1, "../../")
-from helpers.llm.llm_classes import LLM
+from typing import List
+import google.generativeai as genai
+from helpers.llm.llm_classes import LLM, configure_gemini
 from helpers.logger import get_logger
 
 logger = get_logger(__name__)
@@ -197,3 +199,33 @@ def _call_llm_with_config(
             exc_info=True
         )
         raise
+
+def get_embedding(text: str, task_type: str = "retrieval_query") -> List[float]:
+    """
+    Generate an embedding with the model set in config.yml -> embedding.
+
+    The SAME model must be used for indexing and querying, so every caller
+    (vectorization pipeline + RAG nodes) goes through this function.
+
+    Args:
+        text: Text to embed
+        task_type: "retrieval_document" when indexing, "retrieval_query" when searching
+
+    Returns:
+        Embedding vector
+    """
+    emb_cfg = CONFIG["embedding"]
+    if emb_cfg["modelType"] != "gemini":
+        raise ValueError(f"Unsupported embedding provider: {emb_cfg['modelType']}")
+
+    configure_gemini()
+    result = genai.embed_content(
+        model=emb_cfg["modelName"],
+        content=text,
+        task_type=task_type,
+    )
+    vector = result["embedding"]
+    expected = emb_cfg.get("dimension")
+    if expected and len(vector) != expected:
+        raise ValueError(f"Embedding has {len(vector)} dims, expected {expected}")
+    return vector

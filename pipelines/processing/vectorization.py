@@ -4,48 +4,23 @@ import re
 import os
 from typing import Dict, List, Optional
 from dotenv import load_dotenv
-import google.generativeai as genai
 
 sys.path.append("../../")
 from helpers.database.connection_to_db import connect_to_mongodb
 from helpers.logger import get_logger
+from helpers.llm.call_llm import get_embedding, CONFIG
 
 # Load environment variables
 load_dotenv()
 
 logger = get_logger(__name__)
 
-# Get embedding model from environment variable
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "models/text-embedding-004")
-GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
-
-# Configure Google API
-if GOOGLE_API_KEY:
-    genai.configure(api_key=GOOGLE_API_KEY)
-else:
-    logger.warning("GOOGLE_API_KEY not found in environment variables")
+EMBEDDING_MODEL = CONFIG["embedding"]["modelName"]
 
 
 def generate_embedding(text: str) -> List[float]:
-    """
-    Generate embeddings using Google's embedding model.
-    
-    Args:
-        text: Text to embed
-        
-    Returns:
-        List of floats representing the embedding vector
-    """
-    try:
-        result = genai.embed_content(
-            model=EMBEDDING_MODEL,
-            content=text,
-            task_type="retrieval_document"
-        )
-        return result['embedding']
-    except Exception as e:
-        logger.error(f"Error generating embedding: {e}")
-        raise
+    """Embed a document for indexing (via helpers.llm.call_llm.get_embedding)."""
+    return get_embedding(text, task_type="retrieval_document")
 
 
 def parse_project_id(project_id: str) -> tuple:

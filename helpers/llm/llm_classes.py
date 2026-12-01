@@ -9,11 +9,32 @@ import cohere
 import openai
 from openai import OpenAI
 import sys
+from dotenv import load_dotenv
 
 sys.path.insert(1, "../../")
 from helpers.logger import get_logger
 
+load_dotenv()
 logger = get_logger(__name__)
+
+
+def get_gemini_api_key() -> str:
+    """Single place the Gemini key is read from (.env: GEMINI_API_KEY)."""
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise EnvironmentError("GEMINI_API_KEY is not set in .env")
+    return api_key
+
+
+_gemini_configured = False
+
+
+def configure_gemini() -> None:
+    """Configure the Gemini SDK once per process."""
+    global _gemini_configured
+    if not _gemini_configured:
+        genai.configure(api_key=get_gemini_api_key())
+        _gemini_configured = True
 
 
 class LLM:
@@ -98,7 +119,7 @@ class LLM:
     
     def get_gemini_llm(self):
         """Get Google Gemini LLM instance"""
-        genai.configure(api_key=os.getenv('GOOGLE_API_KEY'))
+        configure_gemini()
         model = genai.GenerativeModel(self.model_name)
         logger.info(f"Initialized Gemini: {self.model_name}")
         return GeminiWrapper(model, self.temperature, self.max_tokens)
