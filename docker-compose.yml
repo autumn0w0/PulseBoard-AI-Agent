@@ -1,56 +1,34 @@
-# PulseBoard local infrastructure
-# Everything is grouped under one Docker Compose project: "pulseboard"
+# PulseBoard local infrastructure — Docker Compose project "pulseboard"
 #
-#   docker compose up -d        # start all
-#   docker compose ps           # status
+#   docker compose up -d        # start Postgres + Redis
+#   docker compose ps           # status (both should say "healthy")
 #   docker compose down         # stop (data kept in volumes)
+#   docker compose down -v      # stop AND delete all data
 #
-# Host ports and credentials come from .env (same file the backend uses).
-# Ports are chosen so they do not clash with the threadline or langfuse stacks
-# (those use 27018, 8080, 50051, 6379, 6380, 5432, 3000-3031, 8123, 9000, 9090).
+# Values come from .env. Host ports don't clash with the threadline / langfuse
+# stacks (those use 5432, 6379, 6380, 27018, 8080, 50051, 3000-3031, 8123, 9000, 9090)
+# or Postgres.app (5433).
 
 name: pulseboard
 
 services:
-  mongo:
-    image: mongo:8.0
-    container_name: pulseboard-mongo
+  postgres:
+    image: postgres:17
+    container_name: pulseboard-postgres
     restart: unless-stopped
     ports:
-      - "${MONGODB_PORT:-27020}:27017"
+      - "${POSTGRES_PORT:-5434}:5432"
     environment:
-      MONGO_INITDB_ROOT_USERNAME: ${MONGODB_USERNAME:-admin}
-      MONGO_INITDB_ROOT_PASSWORD: ${MONGODB_PASSWORD:-pulsebord}
-      MONGO_INITDB_DATABASE: ${MONGODB_DATABASE:-datatodashboard}
+      POSTGRES_USER: ${POSTGRES_USER:-pulseboard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pulseboard}
+      POSTGRES_DB: ${POSTGRES_DB:-pulseboard}
     volumes:
-      - mongo_data:/data/db
+      - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
-      interval: 10s
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
       timeout: 5s
-      retries: 5
-
-  weaviate:
-    image: semitechnologies/weaviate:1.27.0
-    container_name: pulseboard-weaviate
-    restart: unless-stopped
-    ports:
-      - "${WEAVIATE_PORT:-8090}:8080"        # HTTP API
-      - "${WEAVIATE_GRPC_PORT:-50060}:50051" # gRPC
-    environment:
-      QUERY_DEFAULTS_LIMIT: 25
-      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
-      PERSISTENCE_DATA_PATH: /var/lib/weaviate
-      DEFAULT_VECTORIZER_MODULE: "none"
-      ENABLE_MODULES: "text2vec-google"
-      CLUSTER_HOSTNAME: node1
-    volumes:
-      - weaviate_data:/var/lib/weaviate
-    healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/v1/.well-known/ready"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      retries: 10
 
   redis:
     image: redis:7-alpine
@@ -67,6 +45,5 @@ services:
       retries: 5
 
 volumes:
-  mongo_data:
-  weaviate_data:
+  postgres_data:
   redis_data:

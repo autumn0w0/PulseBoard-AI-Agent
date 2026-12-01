@@ -1,38 +1,35 @@
+# LLM configuration — every LLM / embedding call goes through helpers/llm/call_llm.py
+# API keys come from .env: GEMINI_API_KEY, COHERE_API_KEY, OPENAI_API_KEY, TOGETHER_API_KEY
+
 primaryLlm:
   modelType: "gemini"
-  modelName: "gemini-2.0-flash-lite"
-  temperature: 0.7
-  max_tokens: 2000
-  response_format: "json_object"
-  endpoint: "https://generativelanguage.googleapis.com/v1beta"
+  modelName: "gemini-3.5-flash-lite"   # fast + cheap; use gemini-3.6-flash for harder tasks
+  max_tokens: 4096
+  # Gemini 3.x deprecates temperature — leave null to use the model default
+  temperature: null
 
 fallbackLlm:
   modelType: "cohere"
-  modelName: "command-r-plus-08-2024"
-  temperature: 0.5
-  max_tokens: 2000
-  response_format: "json_object"
-  endpoint: ""
+  modelName: "command-a-03-2025"
+  max_tokens: 4096
+  temperature: 0.3
 
-# Optional providers (can be enabled if needed)
+# Optional providers (set as primary/fallback by changing modelType/modelName above)
 openaiConfig:
   modelType: "openai"
-  modelName: "gpt-4"
-  temperature: 0.7
-  max_tokens: 2000
-  response_format: "json_object"
-  endpoint: "https://api.openai.com"
+  modelName: "gpt-4.1-mini"
+  max_tokens: 4096
+  temperature: 0.3
 
 togetheraiConfig:
   modelType: "togetherai"
-  modelName: "meta-llama/Llama-3.3-70B-Instruct-Turbo-Free"
-  temperature: 0.5
-  max_tokens: 2000
-  response_format: "json_object"
-  endpoint: "https://api.together.xyz"
+  modelName: "meta-llama/Llama-3.3-70B-Instruct-Turbo"
+  endpoint: "https://api.together.xyz/v1"
+  max_tokens: 4096
+  temperature: 0.3
 
-# Embeddings — used for BOTH indexing (vectorization) and querying (RAG nodes)
+# Embeddings — same model must be used for indexing and querying
 embedding:
   modelType: "gemini"
-  modelName: "models/text-embedding-004"
+  modelName: "gemini-embedding-2"
   dimension: 768

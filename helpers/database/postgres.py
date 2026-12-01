@@ -1,0 +1,111 @@
+"""
+PostgreSQL connection layer for PulseBoard.
+
+- One SQLAlchemy engine per process (DATABASE_URL in .env).
+- `get_session()`      → ORM session for app tables (users, projects, ...).
+- `run_readonly_query()` → run SQL against ONE project's data, as a read-only
+  role, with search_path locked to that project's schema and a time limit.
+  Charts, KPI cards and the analyst bot all go through this.
+"""
+import os
+import re
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional
+
+from dotenv import load_dotenv
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
+
+load_dotenv()
+
+DATABASE_URL = os.getenv(
+    "DATABASE_URL", "postgresql+psycopg://pulseboard:pulseboard@localhost:5434/pulseboard"
+)
+
+# Role used for every query that touches user data (created by migration 0001)
+READONLY_ROLE = "pulseboard_reader"
+DEFAULT_STATEMENT_TIMEOUT_MS = int(os.getenv("QUERY_TIMEOUT_MS", "10000"))
+DEFAULT_MAX_ROWS = 5000
+
+_SCHEMA_RE = re.compile(r"^p_[a-f0-9]{12}$")
+
+_engine: Optional[Engine] = None
+_SessionLocal: Optional[sessionmaker] = None
+
+
+def get_engine() -> Engine:
+    global _engine, _SessionLocal
+    if _engine is None:
+        _engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_size=5, max_overflow=10)
+        _SessionLocal = sessionmaker(bind=_engine, expire_on_commit=False)
+    return _engine
+
+
+@contextmanager
+def get_session() -> Iterator[Session]:
+    """Transactional ORM session: commits on success, rolls back on error."""
+    get_engine()
+    session = _SessionLocal()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def quote_ident(name: str) -> str:
+    """Quote a Postgres identifier (column/table name)."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def validate_schema_name(schema: str) -> str:
+    """Project schemas are always p_<12 hex chars>; reject anything else."""
+    if not _SCHEMA_RE.match(schema or ""):
+        raise ValueError(f"Invalid project schema name: {schema!r}")
+    return schema
+
+
+def run_readonly_query(
+    schema: str,
+    sql: str,
+    params: Optional[Dict[str, Any]] = None,
+    max_rows: int = DEFAULT_MAX_ROWS,
+    timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
+) -> Dict[str, Any]:
+    """
+    Run a SELECT against one project's data safely.
+
+    Safety:
+      - read-only transaction + read-only role (no INSERT/UPDATE/DROP possible)
+      - search_path = project schema only, so `FROM data` means this project
+      - statement_timeout so a bad query can't hang the server
+
+    Returns: {"columns": [...], "rows": [[...], ...], "truncated": bool}
+    """
+    validate_schema_name(schema)
+    with get_engine().connect() as conn:
+        with conn.begin():
+            conn.execute(text("SET TRANSACTION READ ONLY"))
+            conn.execute(text(f"SET LOCAL ROLE {READONLY_ROLE}"))
+            conn.execute(text(f"SET LOCAL search_path TO {schema}"))
+            conn.execute(text(f"SET LOCAL statement_timeout = {int(timeout_ms)}"))
+            result = conn.execute(text(sql), params or {})
+            columns = list(result.keys())
+            rows = result.fetchmany(max_rows + 1)
+    truncated = len(rows) > max_rows
+    return {
+        "columns": columns,
+        "rows": [list(r) for r in rows[:max_rows]],
+        "truncated": truncated,
+    }
+
+
+def grant_reader_on_schema(conn, schema: str) -> None:
+    """Allow the read-only role to SELECT from a project schema."""
+    validate_schema_name(schema)
+    conn.execute(text(f"GRANT USAGE ON SCHEMA {schema} TO {READONLY_ROLE}"))
+    conn.execute(text(f"GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {READONLY_ROLE}"))
