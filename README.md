@@ -1,86 +1,173 @@
 # PulseBoard AI Agent (backend)
 
-Upload data → get a dashboard → ask an AI data analyst about it → download it as Excel.
+Upload a data file → get a dashboard built by AI → ask an AI data analyst about it → personalise it → download it as Excel.
 
-Stack: **FastAPI** · **PostgreSQL** (everything: users, projects, uploaded data) · **Redis** (background jobs, coming) · **Gemini** via `google-genai` (Cohere as fallback).
+This repo is the **API**. The web app is in [PulseBoard-UI](https://github.com/autumn0w0/PulseBoard-UI) — you need both.
+
+**Stack:** FastAPI · PostgreSQL 17 (users, projects, dashboards, chat and the uploaded data itself) · Gemini via `google-genai` (Cohere as fallback) · SQLAlchemy + Alembic · sqlglot
 
 ---
 
-## Prerequisites
+## Quick start
 
-- **Python 3.14** (3.12 / 3.13 also work)
-- **Docker Desktop**
+### 1. Prerequisites
 
-## Setup
+| Tool | Version | Check |
+|---|---|---|
+| Python | 3.14 (3.12 / 3.13 also work) | `python3 --version` |
+| Docker Desktop | any recent | `docker compose version` |
+| Node.js (for the UI) | 20.19+ or 22.12+ | `node --version` |
+| Gemini API key | free at https://aistudio.google.com/apikey | |
+
+A Cohere key (https://dashboard.cohere.com/api-keys) is optional — it's only used when a Gemini call fails.
+
+### 2. Backend
 
 ```bash
+git clone https://github.com/autumn0w0/PulseBoard-AI-Agent.git
 cd PulseBoard-AI-Agent
 
-# 1. Python environment
+# Python environment
 python3 -m venv venv
-source venv/bin/activate
+source venv/bin/activate            # Windows: venv\Scripts\activate
 pip install --upgrade pip
 pip install -r requirements.txt
 
-# 2. Config
-cp env.example .env          # then put your GEMINI_API_KEY (and COHERE_API_KEY) in .env
+# Config — then open .env and set GEMINI_API_KEY (and COHERE_API_KEY if you have one)
+cp env.example .env
 
-# 3. Postgres + Redis in Docker (project "pulseboard")
+# Postgres (+ Redis) in Docker
 docker compose up -d
-docker compose ps            # wait until both are "healthy"
+docker compose ps                   # wait until postgres says "healthy"
 
-# 4. Create the database tables
+# Create the tables and the read-only role
 alembic upgrade head
 
-# 5. Run the API
+# Run the API
 python -m ai_agents.main
 ```
 
-Open **http://localhost:8000/docs** for the interactive API.
+Check it: **http://localhost:8000/health** should say `"database": "ok"`, and **http://localhost:8000/docs** shows every endpoint.
 
-| Container | Host port |
-|---|---|
-| `pulseboard-postgres` | 5434 |
-| `pulseboard-redis` | 6390 |
+### 3. Frontend
 
-Connect with a GUI (pgAdmin, TablePlus…): host `localhost`, port `5434`, user / password / database `pulseboard`.
-
-Useful Docker commands (run in this folder):
+In a second terminal:
 
 ```bash
-docker compose logs -f postgres   # logs
-docker compose stop               # stop, keep data
-docker compose down -v            # remove everything INCLUDING data
+git clone https://github.com/autumn0w0/PulseBoard-UI.git
+cd PulseBoard-UI
+npm install
+npm run dev                         # http://localhost:3000
+```
+
+Open **http://localhost:3000**, sign up, create a project and drop a CSV / Excel / JSON file on it.
+A dashboard is ready in under a minute. Then try the **Ask AI** tab.
+
+### Every day after that
+
+```bash
+cd PulseBoard-AI-Agent && docker compose up -d && source venv/bin/activate && python -m ai_agents.main
+cd PulseBoard-UI && npm run dev
 ```
 
 ---
 
-## Project layout
+## Configuration (`.env`)
 
+| Variable | Default | |
+|---|---|---|
+| `GEMINI_API_KEY` | — | **required** |
+| `COHERE_API_KEY` | — | optional fallback LLM |
+| `OPENAI_API_KEY`, `TOGETHER_API_KEY` | — | only if you switch providers in `helpers/llm/config.yml` |
+| `APP_HOST` / `APP_PORT` | `0.0.0.0` / `8000` | API address |
+| `FRONTEND_URL` | `http://localhost:3000` | browser origins allowed to call the API (CORS), comma-separated |
+| `DATABASE_URL` | `postgresql+psycopg://pulseboard:pulseboard@localhost:5434/pulseboard` | |
+| `POSTGRES_USER` / `_PASSWORD` / `_DB` / `_PORT` | `pulseboard` / `pulseboard` / `pulseboard` / `5434` | used by `docker compose` |
+| `QUERY_TIMEOUT_MS` | `10000` | time limit for any chart / KPI / chat query |
+| `REDIS_PORT`, `REDIS_URL` | `6390` | started by Docker, not used by the code yet (jobs run in-process) |
+| `LOG_LEVEL`, `DEBUG` | `info`, `true` | |
+
+Models live in `helpers/llm/config.yml` (primary `gemini-3.5-flash-lite`, fallback Cohere `command-a-03-2025`).
+
+### Docker
+
+| Container | Host port | |
+|---|---|---|
+| `pulseboard-postgres` | 5434 | GUI login (pgAdmin, TablePlus…): host `localhost`, port `5434`, user / password / db `pulseboard` |
+| `pulseboard-redis` | 6390 | reserved for a future job queue |
+
+```bash
+docker compose logs -f postgres     # logs
+docker compose stop                 # stop, keep data
+docker compose down -v              # delete everything INCLUDING all data
 ```
-ai_agents/
-  main.py              FastAPI app (python -m ai_agents.main)
-  api/routes.py        /api endpoints
-  prompts/             Jinja prompt templates
-helpers/
-  database/postgres.py engine, sessions, run_readonly_query()
-  database/pg_models.py tables (users, projects, datasets, dashboards, chat_messages, jobs)
-  llm/call_llm.py      call_llm(), call_llm_json(), get_embedding()  ← ALL LLM calls go here
-  llm/config.yml       models: primary gemini-3.5-flash-lite, fallback cohere command-a-03-2025
-pipelines/ingestion/   file → typed Postgres table + column profile
-pipelines/dashboard/   KPI candidates, chart compiler, generator, Excel export
-helpers/jobs.py        background jobs with progress
-migrations/            Alembic migrations
-docs/ROADMAP.md        product plan
-```
 
-## How data is stored
+### Troubleshooting
 
-- App tables live in schema `public`.
-- Each project gets its own schema `p_<12 hex>` with one table `data` — the uploaded file with real column types.
-- Every chart / KPI / bot query on project data goes through `run_readonly_query()`: read-only role `pulseboard_reader`, locked to that project's schema, with a time limit (`QUERY_TIMEOUT_MS`).
+| Problem | Fix |
+|---|---|
+| UI says "Can't reach the API" | Is `python -m ai_agents.main` running? Is the UI's `VITE_API_URL` right? |
+| Browser shows CORS errors | The UI must run on a URL listed in `FRONTEND_URL` (default port 3000) |
+| `/health` says database unreachable | `docker compose up -d`, then check `DATABASE_URL` uses port 5434 |
+| `relation "users" does not exist` / `role "pulseboard_reader" does not exist` | Run `alembic upgrade head` |
+| Port 5434 or 6390 already in use | Change `POSTGRES_PORT` / `REDIS_PORT` **and** `DATABASE_URL` in `.env` |
+| Dashboard says "Built with rules (AI unavailable)" | Gemini call failed — check `GEMINI_API_KEY` and the API logs |
+
+---
+
+## Features
+
+### 1. Upload → typed table
+
+`pipelines/ingestion/ingest.py`: CSV, TSV, Excel, JSON (≤ 50 MB) → cleaned column names → type detection
+(integer, float, boolean, date, text) → meaning of each column (measure, category, time, geo, label, id, free text;
+currency / percent hints) → copied into Postgres as a real table.
+
+### 2. AI-built dashboard
+
+`pipelines/dashboard/` — starts automatically after an upload (background job with progress).
+
+1. **KPI candidates** (`kpis.py`) — computed from the data, no AI: totals, averages, counts, top / lowest item
+   ("most watched movie"), most common value, best period, latest period vs previous (% change).
+2. **Plan** (`generator.py` + `prompts/dashboard_plan.jinja`) — one Gemini call picks 4-8 KPI cards and 6-10 charts
+   (type, columns, aggregation). The AI never writes dashboard SQL.
+3. **Compile + validate** (`widgets.py`) — each chart becomes SQL using only real column names, is run read-only, and is
+   dropped if invalid or empty. If Gemini fails, a rule-based plan is used — a dashboard is always produced.
+4. **Layout** — one-screen "bento" grid: KPI row, a wide trend chart, charts three per row, map and table last.
+
+Chart types: `bar`, `horizontal_bar`, `line`, `area`, `pie`, `scatter`, `histogram`, `heatmap`, `map`, `table` + `kpi` cards.
+Columns stored "in millions" (e.g. `Box Office (M)`) are shown in real units.
+
+### 3. AI data analyst (chat)
+
+`pipelines/analyst/agent.py` — question → Gemini writes one PostgreSQL `SELECT` → **safety check** (`sql_guard.py`,
+sqlglot: one SELECT, only the project's `data` table, no system tables/functions) → run read-only → on error the
+error is fed back to Gemini (3 tries) → answer text + KPI / chart / table + follow-up questions.
+Any answer can be pinned to the dashboard ("Add to dashboard").
+
+### 4. Personalisation
+
+`pipelines/dashboard/editor.py` — change a chart's **type**, **colour**, **width**, **position** and **title**,
+the whole dashboard's **colour theme**, **remove** widgets and **undo** (10 steps). Three ways in, same code:
+
+- the chat: *"make the Pokémon by type chart a pie chart"*, *"colour it dark green"*, *"move it to the top"*, *"use warmer colours"*, *"undo"*
+- the ⋯ menu on each card, the **Colours** button, and drag & drop (grip handle) in the UI
+- the API: `POST /api/projects/{id}/dashboard/edit`
+
+Only chart types that fit the data are offered (each widget has `alt_types`); a request that can't work gets a reason.
+The first move/resize switches the dashboard to a manual layout that keeps the user's order and widths.
+**Regenerate** rebuilds the dashboard from scratch (keeps the colour theme, drops other edits).
+
+### 5. Excel export
+
+`export.py`: **Summary** sheet (all KPIs), **one sheet per chart** (data + native Excel chart for bar/line/area/pie),
+**Data** sheet (first 100,000 rows).
+
+---
 
 ## API
+
+Interactive docs with request/response examples: **http://localhost:8000/docs**
 
 | Method | Path | |
 |---|---|---|
@@ -90,40 +177,79 @@ docs/ROADMAP.md        product plan
 | GET | `/api/users/{user_id}/projects` | user's projects (most recent first) |
 | POST | `/api/projects` | create project |
 | GET / DELETE | `/api/projects/{project_id}` | get / delete project (deletes its data) |
-| POST | `/api/projects/{project_id}/upload` | upload CSV, TSV, Excel or JSON (≤ 50 MB) |
+| POST | `/api/projects/{project_id}/upload` | upload a file; starts the dashboard job → `job` |
 | GET | `/api/projects/{project_id}/dataset` | column profile + preview rows |
-| POST | `/api/projects/{project_id}/dashboard/generate` | (re)build dashboard in background → `job` |
+| POST | `/api/projects/{project_id}/dashboard/generate` | (re)build the dashboard in background → `job` |
 | GET | `/api/jobs/{job_id}` | job progress: `status` queued/running/done/failed, `progress` 0-100, `step` |
-| GET | `/api/projects/{project_id}/dashboard` | dashboard widgets with live data |
-| DELETE | `/api/projects/{project_id}/dashboard/widgets/{widget_id}` | remove a widget |
+| GET | `/api/projects/{project_id}/dashboard` | widgets with live data, `theme`, `palettes`, `can_undo` (`?debug=true` adds SQL) |
+| POST | `/api/projects/{project_id}/dashboard/edit` | personalise: `{"ops": [...]}` (see below) |
+| POST | `/api/projects/{project_id}/dashboard/undo` | undo the last edit |
+| DELETE | `/api/projects/{project_id}/dashboard/widgets/{widget_id}` | remove a widget (undoable) |
 | GET | `/api/projects/{project_id}/dashboard/export` | download as Excel |
+| POST | `/api/projects/{project_id}/chat` | ask the analyst `{"question": "..."}` |
+| GET / DELETE | `/api/projects/{project_id}/chat` | history + starter questions / start a new chat |
+| POST | `/api/projects/{project_id}/chat/{message_id}/add-to-dashboard` | pin an answer to the dashboard |
 | GET | `/health` | API + database status |
 
-## Dashboards
+Edit ops (applied together, all or nothing, one undo step):
 
-Upload a file → a dashboard is generated automatically in the background
-(the upload response contains a `job`; poll `GET /api/jobs/{job_id}` until `status` is `done`).
+```json
+{"ops": [
+  {"op": "set_type",    "widget": "w3", "type": "pie"},
+  {"op": "set_color",   "widget": "w3", "color": "dark green"},
+  {"op": "set_palette", "palette": "ocean"},
+  {"op": "rename",      "widget": "w3", "title": "Pokémon per type"},
+  {"op": "move",        "widget": "w3", "to": "top"},
+  {"op": "move",        "widget": "w3", "after": "w1"},
+  {"op": "resize",      "widget": "w3", "width": "full"},
+  {"op": "remove",      "widget": "w5"}
+]}
+```
 
-How it's built (`pipelines/dashboard/`):
+Colours: a name (`red`, `dark blue`, `light green`…), `#hex`, or `null` for the theme colour.
+Themes: `default`, `ocean`, `forest`, `sunset`, `berry`, `vivid`, `mono`. Widths: `small` 4, `medium` 6, `large` 8, `full` 12 columns.
 
-1. **KPI candidates** (`kpis.py`) — computed from the column profile, no AI: totals, averages, counts,
-   top / lowest item (e.g. most watched movie), most common value, best period, latest period vs previous (% change).
-2. **Plan** (`generator.py` + `ai_agents/prompts/dashboard_plan.jinja`) — one Gemini call picks 4-8 KPI cards and
-   6-10 charts as JSON (type, columns, aggregation). It never writes SQL.
-3. **Compile + validate** (`widgets.py`) — each chart spec is turned into SQL using only real column names,
-   run read-only, and dropped if invalid or empty. If Gemini fails, a rule-based plan is used — a dashboard is always produced.
-4. **Layout** — 12-column grid; KPI cards `w=3,h=1`, charts `w=6,h=4`, line/area/table `w=12`, map `w=12,h=5`.
+---
 
-Widget types: `kpi`, `bar`, `horizontal_bar`, `line`, `area`, `pie`, `scatter`, `histogram`, `heatmap`, `map`, `table`.
-Each widget in `GET /dashboard` has `layout` {x,y,w,h}, `encoding` (which columns to draw, labels, number format,
-time grain) and `data` — `{columns, rows}` for charts, `{value, label, previous, change_pct}` for KPIs.
+## How data is stored
 
-Excel export (`export.py`): **Summary** sheet (all KPIs), **one sheet per chart** (data + native Excel chart for
-bar/line/area/pie), **Data** sheet (first 100,000 rows).
+- App tables (users, projects, datasets, dashboards, chat_messages, jobs) live in schema `public`.
+- Each project gets its own schema `p_<12 hex>` with one table `data` — the uploaded file with real column types.
+- A dashboard is one JSON document (`dashboards.spec`): widgets (type, columns, SQL, encoding, layout, style), theme, layout mode and the undo stack. Data is never stored in it — it's queried live.
+- Every chart / KPI / chat query on project data goes through `run_readonly_query()`: read-only transaction, read-only
+  role `pulseboard_reader`, `search_path` locked to that project's schema, time limit `QUERY_TIMEOUT_MS`.
 
-Background jobs run in a thread pool in the API process (`helpers/jobs.py`); progress is stored in the `jobs` table.
+## Project layout
 
-## LLM layer
+```
+ai_agents/
+  main.py                FastAPI app (python -m ai_agents.main)
+  api/routes.py          all /api endpoints
+  prompts/               Jinja prompts: dashboard_plan, analyst_sql, analyst_answer
+helpers/
+  database/postgres.py   engine, sessions, run_readonly_query()
+  database/pg_models.py  tables
+  llm/call_llm.py        call_llm(), call_llm_json(), get_embedding()  ← every LLM call goes here
+  llm/config.yml         which models
+  jobs.py                background jobs with progress
+pipelines/
+  ingestion/ingest.py    file → typed Postgres table + column profile
+  dashboard/             kpis.py, widgets.py (spec → SQL), generator.py, editor.py (personalisation), export.py
+  analyst/               agent.py (chat), sql_guard.py (SQL safety check)
+migrations/              Alembic migrations
+tests/                   pytest
+docs/ROADMAP.md          product plan and phases
+```
+
+## Development
+
+```bash
+pip install pytest
+python -m pytest tests          # SQL guard, dashboard editor, chat edit flow — no database or API key needed
+python -m tests.call_llm_example  # live LLM smoke test (needs GEMINI_API_KEY)
+```
+
+LLM helper:
 
 ```python
 from helpers.llm.call_llm import call_llm, call_llm_json, get_embedding
@@ -134,13 +260,14 @@ call_llm_json("Return JSON ...")                        # -> dict / list
 get_embedding("monthly revenue by region")              # -> list[float] (768)
 ```
 
-Smoke test (needs `GEMINI_API_KEY`): `python -m tests.call_llm_example`
-
-## Database migrations
-
 After changing `helpers/database/pg_models.py`:
 
 ```bash
 alembic revision --autogenerate -m "describe change"
 alembic upgrade head
 ```
+
+## Known limitations
+
+- **No real authentication yet** — the API trusts the user / project ids it's sent. Run it locally only, don't expose it to the internet. JWT auth is the next phase (see `docs/ROADMAP.md`).
+- Background jobs run in the API process; restarting the API cancels a dashboard that's being built (just press Regenerate).

@@ -1,6 +1,6 @@
 # PulseBoard local infrastructure — Docker Compose project "pulseboard"
 #
-#   docker compose up -d        # start Postgres + Redis
+#   docker compose up -d        # start Postgres + Redis (Redis is reserved for a future job queue)
 #   docker compose ps           # status (both should say "healthy")
 #   docker compose down         # stop (data kept in volumes)
 #   docker compose down -v      # stop AND delete all data
