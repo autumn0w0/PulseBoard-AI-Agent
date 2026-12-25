@@ -26,7 +26,9 @@ import uuid
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+import sqlglot
 from sqlalchemy import delete, select
+from sqlglot import exp
 
 from helpers.database.pg_models import ChatMessage, Dashboard, Project
 from helpers.database.postgres import get_session, run_readonly_query
@@ -169,6 +171,7 @@ def _answer(ctx: Dict[str, Any], question: str, sql: str, result: Dict[str, Any]
                 "result": _format_rows(result["columns"], rows, ANSWER_ROWS) if rows else "(no rows)",
                 "total_rows": len(rows), "truncated": len(rows) > ANSWER_ROWS,
                 "shown_rows": min(len(rows), ANSWER_ROWS),
+                "limited_to": _hit_limit(sql, len(rows)),
             },
         )
         if isinstance(out, dict) and isinstance(out.get("answer"), str) and out["answer"].strip():
@@ -177,6 +180,45 @@ def _answer(ctx: Dict[str, Any], question: str, sql: str, result: Dict[str, Any]
     except Exception as e:
         logger.warning(f"Answer step failed, using plain summary: {e}")
     return {"answer": _plain_summary(result), "follow_ups": []}
+
+
+def _limit_of(tree: exp.Expression) -> Optional[int]:
+    limit = tree.args.get("limit")
+    n = limit.expression if limit is not None else None
+    return int(n.name) if isinstance(n, exp.Literal) and n.name.isdigit() else None
+
+
+def _hit_limit(sql: str, rows: int) -> Optional[int]:
+    """The query's LIMIT when it was reached, i.e. when the result is probably only part of the data."""
+    try:
+        n = _limit_of(sqlglot.parse_one(sql, read="postgres"))
+    except sqlglot.errors.SqlglotError:
+        return None
+    return n if n and n > 1 and rows >= n else None
+
+
+# hour of day, day of week, month of year
+_CYCLE = re.compile(r"EXTRACT\(\s*(HOUR|DOW|ISODOW|MONTH)\b|DATE_PART\(\s*'(HOUR|DOW|ISODOW|MONTH)'|"
+                    r"'(FM)?(HH24(:00|:MI)?|HH12.*|DY|DAY|MON|MONTH)'", re.I)
+
+
+def _whole_cycle(sql: str, question: str) -> str:
+    """
+    Drop a default LIMIT from "by hour / weekday / month" results: with 10 of 24 hours, the missing
+    ones look like zero. A number the user asked for ("top 5 hours") is kept.
+    """
+    if re.search(r"\d|\b(top|two|three|four|five|six|ten)\b", question, re.I):
+        return sql
+    try:
+        tree = sqlglot.parse_one(sql, read="postgres")
+    except sqlglot.errors.SqlglotError:
+        return sql
+    if not isinstance(tree, exp.Select) or not tree.args.get("group") or (_limit_of(tree) or 0) < 5:
+        return sql
+    if not any(_CYCLE.search(e.sql(dialect="postgres")) for e in tree.expressions):
+        return sql
+    tree.set("limit", None)
+    return tree.sql(dialect="postgres")
 
 
 def _plain_summary(result: Dict[str, Any]) -> str:
@@ -293,8 +335,6 @@ def value_scale(sql: str, columns: List[Dict[str, Any]], alias: str = "value") -
     (1_000_000, column name) so the UI shows real units — same idea as the dashboard's scale hint.
     Counts and ratios between columns are left alone.
     """
-    import sqlglot
-    from sqlglot import exp
     try:
         tree = sqlglot.parse_one(sql, read="postgres")
     except Exception:
@@ -356,7 +396,7 @@ def _run_with_retries(ctx: Dict[str, Any], question: str, history: List[Dict[str
             return plan, None, None, None
         sql = str(plan.get("sql") or "")
         try:
-            sql = check_sql(sql)
+            sql = check_sql(_whole_cycle(check_sql(sql), question))
             result = run_readonly_query(ctx["schema"], sql, max_rows=MAX_RESULT_ROWS)
             logger.info(f"Analyst SQL ok on attempt {attempt}")
             return plan, sql, result, None

@@ -9,17 +9,18 @@ Every KPI query returns one row with:
     label        optional — the "who/what/when" (e.g. "Avatar", "2024-03")
     previous     optional — previous period's value, for a % change badge
 """
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
-from helpers.database.postgres import quote_ident, run_readonly_query
+from helpers.database.postgres import quote_ident
 from helpers.logger import get_logger
+from pipelines.dashboard.summaries import BUILD_TIMEOUT_MS, summarized_query
 from pipelines.dashboard.widgets import (
     agg_expr,
     is_numeric,
     time_expr,
     time_grain,
     time_label_expr,
-    to_json_value,
     value_format,
 )
 
@@ -138,12 +139,12 @@ def build_kpi_candidates(columns: List[Dict[str, Any]], row_count: int) -> List[
     return cands
 
 
-def run_kpi(schema: str, kpi: Dict[str, Any]) -> Dict[str, Any]:
+def run_kpi(schema: str, kpi: Dict[str, Any], timeout_ms: Optional[int] = None) -> Dict[str, Any]:
     """Execute a KPI → {"value", "label", "previous", "change_pct"}."""
-    res = run_readonly_query(schema, kpi["sql"], max_rows=1)
+    res = summarized_query(schema, kpi["sql"], max_rows=1, timeout_ms=timeout_ms)
     if not res["rows"]:
         return {"value": None}
-    row = dict(zip(res["columns"], (to_json_value(v) for v in res["rows"][0])))
+    row = dict(zip(res["columns"], res["rows"][0]))
     out = {"value": row.get("value"), "label": row.get("label"), "previous": row.get("previous")}
     prev, val = out["previous"], out["value"]
     if isinstance(prev, (int, float)) and isinstance(val, (int, float)) and prev:
@@ -152,15 +153,14 @@ def run_kpi(schema: str, kpi: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def evaluate_candidates(schema: str, cands: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Run every candidate; keep the ones that return a value."""
-    good = []
-    for c in cands:
+    """Run every candidate (a few at a time); keep the ones that return a value."""
+    def run(c: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         try:
-            r = run_kpi(schema, c)
+            r = run_kpi(schema, c, BUILD_TIMEOUT_MS)
         except Exception as e:
             logger.warning(f"KPI {c['id']} ({c['title']}) failed: {e}")
-            continue
-        if r.get("value") is None:
-            continue
-        good.append({**c, "result": r})
-    return good
+            return None
+        return None if r.get("value") is None else {**c, "result": r}
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return [c for c in pool.map(run, cands) if c]

@@ -21,6 +21,9 @@ First rows:
 - Never SUM or AVG a column whose meaning is id, or a coordinate. "How many" / "volume" = COUNT(*).
 - Ignore NULLs in groupings (WHERE col IS NOT NULL).
 - Rankings / breakdowns: ORDER BY the value and LIMIT (default 10, max 50). Trends: GROUP BY period ORDER BY period.
+- Hour of day, day of week, month of year: return EVERY value (no LIMIT) ordered by time, not by value, and use "bar". The answer
+  will name the highest one. Labels: to_char(col, 'HH24:00') for hours; to_char(col, 'Dy') with GROUP BY / ORDER BY
+  EXTRACT(isodow FROM col) for weekdays.
 - Time trends on a date column: date_trunc('month', col)::date (or week/quarter/year to suit the range). A year stored as integer is used as is.
 - Headers like "Box Office (M)" mean the numbers are in millions — keep the stored numbers, the answer will mention the unit.
 - Never select more than 200 rows. For "show me rows" questions select the useful columns and LIMIT 50.

@@ -85,6 +85,11 @@ def keep_raw(schema: str, source: Path) -> None:
             old.unlink(missing_ok=True)
 
 
+def current_raw(schema: str) -> Path | None:
+    """The project's raw copy. None for data uploaded before raw copies were kept."""
+    return next(iter(sorted(project_dir(schema).glob("raw.*"))), None)
+
+
 def delete_project_files(schema: str) -> None:
     shutil.rmtree(project_dir(schema), ignore_errors=True)
 

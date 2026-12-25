@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -73,6 +73,32 @@ class Dataset(Base):
     uploaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     project: Mapped[Project] = relationship(back_populates="dataset")
+
+
+class DataLoad(Base):
+    """One upload of a file into a project, successful or not (load history)."""
+    __tablename__ = "data_loads"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
+    filename: Mapped[str] = mapped_column(String(255))
+    file_size: Mapped[int] = mapped_column(BigInteger)
+    mode: Mapped[str] = mapped_column(String(20), default="replace", server_default="replace")  # replace | append | upsert
+    status: Mapped[str] = mapped_column(String(20))  # running | loaded | failed
+    # append / upsert: how this file changed the data
+    rows_added: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    rows_updated: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    # the project's data after this load
+    raw_rows: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)  # including blank rows
+    row_count: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)  # rows stored (blank ones dropped)
+    duplicate_rows: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    # [{name, original_name, dtype}] — to see how columns change between loads
+    columns: Mapped[Optional[List[Dict[str, Any]]]] = mapped_column(JSONB, nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Dashboard(Base):

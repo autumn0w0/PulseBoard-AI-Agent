@@ -10,11 +10,12 @@ import re
 import shutil
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.exc import ProgrammingError
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from helpers.database.pg_models import Project, User
@@ -32,11 +33,14 @@ from pipelines.analyst.agent import (
 from pipelines.dashboard.editor import PALETTES, EditError, apply_ops, palette_colors
 from pipelines.dashboard.export import build_workbook
 from pipelines.dashboard.generator import generate_dashboard, render_dashboard
+from pipelines.ingestion.history import latest_loaded, list_loads
 from pipelines.ingestion.ingest import IngestionError, drop_project_schema
+from pipelines.ingestion.quality import build_report
 from pipelines.ingestion.storage import (
     MAX_SPREADSHEET_MB,
     MAX_UPLOAD_MB,
     check_upload,
+    current_raw,
     delete_project_files,
     save_upload,
 )
@@ -237,16 +241,30 @@ def get_config():
 
 @router.post("/projects/{project_id}/upload", tags=["Data"], status_code=202)
 def upload_data(project_id: uuid.UUID, file: UploadFile = File(...),
+                mode: Literal["replace", "append", "upsert"] = Query(
+                    "replace", description="replace all data, append rows, or upsert: add rows and replace those with the same key"),
+                key: Optional[str] = Query(None, description="upsert: name of the column that identifies a row"),
                 generate_dashboard: bool = Query(True, description="Build the dashboard after loading the data")):
     """
-    Upload CSV / TSV / Excel / JSON. Replaces any previous data in the project.
+    Upload CSV / TSV / Excel / JSON. Replaces the project's data, or adds to it (`mode`);
+    adding keeps the dashboard as it is and refreshes its numbers.
     The file is saved, then loaded (types detected, stored as a real Postgres table) and turned
     into a dashboard in the background — poll `GET /api/jobs/{job_id}`. If the file can't be
     loaded the job fails with the reason and the previous data stays.
     """
     filename = (file.filename or "upload")[-255:]
     with get_session() as s:
-        schema = _get_project(s, project_id).schema_name
+        project = _get_project(s, project_id)
+        schema = project.schema_name
+        columns = [c["name"] for c in project.dataset.columns] if project.dataset else None
+    if mode != "replace":
+        if columns is None:
+            raise HTTPException(400, "There's no data to add to yet. Upload a file first.")
+        if current_raw(schema) is None:
+            raise HTTPException(400, "This data was uploaded before PulseBoard kept a raw copy. "
+                                     "Replace it once with the full file; after that you can add rows.")
+        if mode == "upsert" and key not in columns:
+            raise HTTPException(400, "Choose the column that identifies a row.")
     if active_job(project_id):
         raise HTTPException(409, BUSY)
     try:
@@ -256,8 +274,8 @@ def upload_data(project_id: uuid.UUID, file: UploadFile = File(...),
         raise HTTPException(400, str(e))
 
     try:
-        job = start_job(project_id, "upload", reuse=False, fn=lambda pid, progress: run_upload(
-            pid, schema, path, filename, generate_dashboard, progress))
+        job = start_job(project_id, "upload" if mode == "replace" else "update", reuse=False, fn=lambda pid, progress: run_upload(
+            pid, schema, path, filename, generate_dashboard, progress, mode, key if mode == "upsert" else None))
     except Exception as e:
         shutil.rmtree(path.parent, ignore_errors=True)
         if isinstance(e, JobConflict):
@@ -283,6 +301,20 @@ def get_dataset(project_id: uuid.UUID, preview_rows: int = 20):
     preview = run_readonly_query(schema, "SELECT * FROM data LIMIT :n",
                                  {"n": max(1, min(preview_rows, 200))})
     return {"status": "success", "project_id": str(project_id), **info, "preview": preview}
+
+
+@router.get("/projects/{project_id}/quality", tags=["Data"])
+def get_quality(project_id: uuid.UUID):
+    """Data quality report for the current data, plus the project's load history (newest first)."""
+    with get_session() as s:
+        ds = _get_project(s, project_id).dataset
+        try:
+            load = latest_loaded(s, project_id)
+            loads = list_loads(s, project_id)
+        except ProgrammingError:
+            raise HTTPException(503, "The database needs an update: run `alembic upgrade head` in PulseBoard-AI-Agent.")
+        report = build_report(ds.columns, ds.row_count, load and load.raw_rows, load and load.duplicate_rows) if ds else None
+    return {"status": "success", "project_id": str(project_id), "report": report, "loads": loads}
 
 
 # ---------------------------------------------------------------------------

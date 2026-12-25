@@ -59,7 +59,7 @@ def test_hour_and_weekday_charts():
 
 
 def plan(monkeypatch, charts, data, columns=COLUMNS):
-    monkeypatch.setattr(generator, "run_widget", lambda schema, w: {"columns": [], "rows": data[w["x"]]})
+    monkeypatch.setattr(generator, "run_widget", lambda schema, w, timeout_ms=None: {"columns": [], "rows": data[w["x"]]})
     _, made, problems = generator._materialise("p", {"charts": charts}, columns, [])
     return made, problems
 

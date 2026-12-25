@@ -28,8 +28,8 @@ _Last updated: 25 Dec 2026_
    drag & drop, or the chat ("make the type chart a pie"). `pipelines/dashboard/editor.py`.
 5. ⏳ **Data pipeline**
    - ✅ Large files: CSV / TSV up to 2 GB in the background (chunked upload → Parquet raw layer → DuckDB → Postgres)
-   - Data quality report (values that didn't parse, blanks, duplicates) and load history
-   - Pre-computed summary tables for big datasets; append / upsert instead of replacing everything
+   - ✅ Data quality report (unreadable values, duplicates, placeholders, blanks) and load history with column changes
+   - ✅ Summary layer (stored dashboard results per data version); append / upsert with a key column
    - Import from another database
 6. ⏳ **Security & quality**
    - Rotate the old MongoDB Atlas credentials that are in git history

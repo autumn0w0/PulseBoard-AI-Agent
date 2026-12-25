@@ -60,3 +60,27 @@ def test_no_dashboard(monkeypatch):
     calls = setup(monkeypatch, [{"kind": "edit", "ops": [{"op": "undo"}]}], lambda o: None)
     _, _, _, error = agent._run_with_retries({**CTX, "dashboard": None}, "undo", [])
     assert "no dashboard" in error.lower() and calls["applied"] == []
+
+
+# --- partial results ---------------------------------------------------------
+def test_default_limit_is_dropped_for_hours_but_not_for_rankings():
+    from pipelines.analyst.agent import _whole_cycle
+
+    hours = "SELECT EXTRACT(HOUR FROM created) AS label, COUNT(*) AS value FROM data GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
+    assert "LIMIT" not in _whole_cycle(hours, "Which hour has the most complaints?")
+    assert _whole_cycle(hours, "Top 10 hours by complaints") == hours
+    named = "SELECT to_char(created, 'HH24:00') AS label, COUNT(*) AS value FROM data GROUP BY 1 ORDER BY 1 LIMIT 10"
+    assert "LIMIT" not in _whole_cycle(named, "complaints by hour")
+    winner = hours.replace("LIMIT 10", "LIMIT 1")
+    assert _whole_cycle(winner, "Which hour has the most complaints?") == winner
+    cities = "SELECT city AS label, COUNT(*) AS value FROM data WHERE EXTRACT(HOUR FROM created) = 9 GROUP BY 1 LIMIT 10"
+    assert _whole_cycle(cities, "Which city is busiest in the morning?") == cities
+
+
+def test_a_reached_limit_is_reported():
+    from pipelines.analyst.agent import _hit_limit
+
+    sql = "SELECT city, COUNT(*) FROM data GROUP BY 1 LIMIT 10"
+    assert _hit_limit(sql, 10) == 10
+    assert _hit_limit(sql, 6) is None
+    assert _hit_limit("SELECT city FROM data", 10) is None

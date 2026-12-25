@@ -17,6 +17,7 @@ from ai_agents.api.routes import router
 from helpers.database.postgres import get_engine
 from helpers.jobs import recover_interrupted_jobs
 from helpers.logger import get_logger
+from pipelines.ingestion.history import fail_interrupted_loads
 from pipelines.ingestion.storage import clean_leftovers
 
 load_dotenv()
@@ -30,6 +31,7 @@ async def lifespan(_: FastAPI):
     try:
         recover_interrupted_jobs()
         clean_leftovers()
+        fail_interrupted_loads()
     except Exception as e:  # still start, so /health can say what's wrong
         logger.error(f"Startup clean-up skipped: {e}")
     yield

@@ -12,6 +12,10 @@ Column headers that hint at units: {{ units or "none" }}
 ## Result ({{ total_rows }} row{{ "" if total_rows == 1 else "s" }}{% if truncated %}, first {{ shown_rows }} shown{% endif %})
 {{ result }}
 
+{% if limited_to %}
+IMPORTANT: the query stopped at {{ limited_to }} rows, so there is more data than you see here. Don't say or suggest what is
+lowest, smallest, missing or quiet, and don't give totals or shares of the whole.
+{% endif %}
 ## Write the answer
 - Lead with the direct answer in the first sentence, with the key number(s) — use ONLY numbers from the result.
 - Then 1-3 short sentences of insight (top/bottom, gap between them, share, trend direction, anything surprising).

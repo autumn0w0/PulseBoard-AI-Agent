@@ -10,7 +10,7 @@ PostgreSQL connection layer for PulseBoard.
 import os
 import re
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
@@ -69,22 +69,13 @@ def validate_schema_name(schema: str) -> str:
     return schema
 
 
-def run_readonly_query(
-    schema: str,
-    sql: str,
-    params: Optional[Dict[str, Any]] = None,
-    max_rows: int = DEFAULT_MAX_ROWS,
-    timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
-) -> Dict[str, Any]:
+@contextmanager
+def _readonly_connection(schema: str, timeout_ms: int) -> Iterator[Any]:
     """
-    Run a SELECT against one project's data safely.
-
-    Safety:
+    A connection that can only read one project's data:
       - read-only transaction + read-only role (no INSERT/UPDATE/DROP possible)
       - search_path = project schema only, so `FROM data` means this project
       - statement_timeout so a bad query can't hang the server
-
-    Returns: {"columns": [...], "rows": [[...], ...], "truncated": bool}
     """
     validate_schema_name(schema)
     with get_engine().connect() as conn:
@@ -95,11 +86,42 @@ def run_readonly_query(
             conn.execute(text(f"SET LOCAL statement_timeout = {int(timeout_ms)}"))
             # big tables: always scan from the first row, so "the first N rows" means that
             conn.execute(text("SET LOCAL synchronize_seqscans = off"))
-            # limit in the database: the driver would otherwise load the whole result into memory
-            limited = f"SELECT * FROM (\n{sql.strip().rstrip(';')}\n) AS q LIMIT {int(max_rows) + 1}"
-            result = conn.execute(text(limited), params or {})
-            columns = list(result.keys())
-            rows = result.fetchall()
+            yield conn
+
+
+def _limited(sql: str, rows: int) -> str:
+    """Limit in the database: the driver would otherwise load the whole result into memory."""
+    return f"SELECT * FROM (\n{sql.strip().rstrip(';')}\n) AS q LIMIT {int(rows)}"
+
+
+def stream_readonly_query(schema: str, sql: str, max_rows: int, timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
+                          batch: int = 5000) -> Iterator[Tuple[List[str], List[Any]]]:
+    """Like run_readonly_query for big results: yields (columns, rows) in batches, at least once."""
+    with _readonly_connection(schema, timeout_ms) as conn:
+        result = conn.execution_options(stream_results=True, max_row_buffer=batch).execute(text(_limited(sql, max_rows)))
+        columns = list(result.keys())
+        rows = result.fetchmany(batch)
+        yield columns, rows
+        while rows := result.fetchmany(batch):
+            yield columns, rows
+
+
+def run_readonly_query(
+    schema: str,
+    sql: str,
+    params: Optional[Dict[str, Any]] = None,
+    max_rows: int = DEFAULT_MAX_ROWS,
+    timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
+) -> Dict[str, Any]:
+    """
+    Run a SELECT against one project's data safely (see _readonly_connection).
+
+    Returns: {"columns": [...], "rows": [[...], ...], "truncated": bool}
+    """
+    with _readonly_connection(schema, timeout_ms) as conn:
+        result = conn.execute(text(_limited(sql, max_rows + 1)), params or {})
+        columns = list(result.keys())
+        rows = result.fetchall()
     truncated = len(rows) > max_rows
     return {
         "columns": columns,

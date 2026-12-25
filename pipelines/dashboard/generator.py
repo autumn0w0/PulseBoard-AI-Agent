@@ -26,6 +26,7 @@ from pipelines.dashboard.kpis import (
     evaluate_candidates,
     run_kpi,
 )
+from pipelines.dashboard.summaries import BUILD_TIMEOUT_MS
 from pipelines.dashboard.widgets import (
     WidgetError,
     compile_widget,
@@ -205,6 +206,20 @@ def _weak_chart(w: Dict[str, Any], rows: List[List[Any]], shown: List[Tuple[Dict
     return None
 
 
+def refresh_dashboard(project_id, progress: Optional[ProgressFn] = None) -> None:
+    """New rows, same dashboard: recompute every widget's data and keep the user's design."""
+    with get_session() as s:
+        project = s.get(Project, project_id)
+        schema, columns, spec = project.schema_name, project.dataset.columns, project.dashboard.spec
+    if progress:
+        progress(20, "Refreshing the dashboard")
+    render_dashboard(schema, spec, columns=columns, timeout_ms=BUILD_TIMEOUT_MS)
+    with get_session() as s:
+        project = s.get(Project, project_id)
+        if project is not None:
+            project.status = "ready"
+
+
 def _chart_key(w: Dict[str, Any]) -> Tuple:
     return (w["type"], w.get("x"), w.get("x_part"), w.get("y"), w.get("agg"), w.get("series"))
 
@@ -244,7 +259,7 @@ def _materialise(schema: str, plan: Dict[str, Any], columns: List[Dict[str, Any]
         if _chart_key(w) in seen:
             continue
         try:
-            data = run_widget(schema, w)
+            data = run_widget(schema, w, BUILD_TIMEOUT_MS)
         except Exception as e:
             problems.append(f"{w['title']}: query failed ({e})")
             continue
@@ -433,14 +448,14 @@ def _attach_scale(out: Dict[str, Any], w: Dict[str, Any], columns: List[Dict[str
 
 
 def render_widget(schema: str, w: Dict[str, Any], include_sql: bool = False,
-                  columns: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+                  columns: Optional[List[Dict[str, Any]]] = None, timeout_ms: Optional[int] = None) -> Dict[str, Any]:
     hidden = ("source_id",) if include_sql else ("sql", "source_id")
     out = {k: v for k, v in w.items() if k not in hidden}
     try:
         if w["type"] == "kpi":
-            out["data"] = run_kpi(schema, w)
+            out["data"] = run_kpi(schema, w, timeout_ms)
         else:
-            out["data"] = run_widget(schema, w)
+            out["data"] = run_widget(schema, w, timeout_ms)
     except Exception as e:
         logger.warning(f"Widget {w.get('id')} failed: {e}")
         out["data"], out["error"] = None, "Could not load this widget"
@@ -459,12 +474,13 @@ def render_widget(schema: str, w: Dict[str, Any], include_sql: bool = False,
 
 
 def render_dashboard(schema: str, spec: Dict[str, Any], include_sql: bool = False,
-                     columns: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
-    """Run every widget's query (in parallel) and attach the data."""
+                     columns: Optional[List[Dict[str, Any]]] = None,
+                     timeout_ms: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Attach the data to every widget, from the summary table or by running its query (in parallel)."""
     # Re-arrange on every read so dashboards saved with an older layout still look right
     from pipelines.dashboard.editor import arrange  # editor imports this module
 
     widgets = [{**w, "layout": dict(w.get("layout") or {})} for w in spec.get("widgets", [])]
     arrange({**spec, "widgets": widgets})
     with ThreadPoolExecutor(max_workers=6) as pool:
-        return list(pool.map(lambda w: render_widget(schema, w, include_sql, columns), widgets))
+        return list(pool.map(lambda w: render_widget(schema, w, include_sql, columns, timeout_ms), widgets))

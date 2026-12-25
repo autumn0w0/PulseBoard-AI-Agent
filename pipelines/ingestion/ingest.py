@@ -17,6 +17,7 @@ import io
 import re
 import unicodedata
 import warnings
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Tuple
 
 import numpy as np
@@ -30,6 +31,7 @@ from helpers.database.postgres import (
     validate_schema_name,
 )
 from helpers.logger import get_logger
+from pipelines.dashboard.summaries import SUMMARY_COLUMNS
 
 logger = get_logger(__name__)
 
@@ -121,12 +123,21 @@ def read_file(contents: bytes, filename: str) -> pd.DataFrame:
     except Exception as e:
         raise IngestionError(f"Could not read the file: {e}") from e
 
+    raw_rows = len(df)
     df = df.dropna(how="all").dropna(axis=1, how="all")
     if df.empty:
         raise IngestionError("No data rows found in the file.")
     if df.shape[1] > MAX_COLUMNS:
         raise IngestionError(f"Too many columns ({df.shape[1]}); the limit is {MAX_COLUMNS}.")
-    return df.reset_index(drop=True)
+    df = df.reset_index(drop=True)
+    df.attrs["raw_rows"] = raw_rows
+    return df
+
+
+def spreadsheet_to_tsv(path: Path, target: Path) -> None:
+    """Excel / JSON → the text form bulk.py reads, for combining it with data that's already there."""
+    df = read_file(path.read_bytes(), path.name)
+    df.to_csv(target, sep="\t", index=False)
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +222,14 @@ def _try_datetime(s: pd.Series) -> Tuple[pd.Series, bool]:
     return parsed, ok
 
 
+def _invalid(original: pd.Series, parsed: pd.Series) -> Dict[str, Any]:
+    """Values that were there but couldn't be read as the column's type (stored as NULL)."""
+    bad = original[original.notna() & parsed.isna()].astype(str)
+    if bad.empty:
+        return {}
+    return {"invalid_count": len(bad), "invalid_samples": [v[:80] for v in bad.value_counts().index[:5]]}
+
+
 def convert_column(s: pd.Series) -> Tuple[pd.Series, str, Dict[str, Any]]:
     """Detect a column's type and convert it. Returns (series, dtype, extra_info)."""
     s = _normalize_nulls(s)
@@ -244,6 +263,7 @@ def convert_column(s: pd.Series) -> Tuple[pd.Series, str, Dict[str, Any]]:
         has_leading_zero = non_null.astype(str).str.match(r"^0\d").any()
         if has_leading_zero:
             return non_null.astype(str).reindex(s.index), "text", info
+        info.update(_invalid(s, num))
         if (nn == nn.round()).all() and nn.abs().max() < 9e15:
             return num.round().astype("Int64"), "integer", info
         return num.astype(float), "float", info
@@ -251,6 +271,7 @@ def convert_column(s: pd.Series) -> Tuple[pd.Series, str, Dict[str, Any]]:
     # Dates
     dt, ok = _try_datetime(s)
     if ok:
+        info.update(_invalid(s, dt))
         nn = dt.dropna()
         is_date = (nn.dt.normalize() == nn).all()
         return dt, "date" if is_date else "datetime", info
@@ -457,6 +478,8 @@ def load_table(schema: str, profile: List[Dict[str, Any]], feed: Callable[[Any],
                 feed(copy)
             cur.execute(f"ANALYZE {new}")
             cur.execute(f"DROP TABLE IF EXISTS {schema}.{DATA_TABLE}")
+            cur.execute(f"DROP TABLE IF EXISTS {schema}.summary")  # results computed from the old rows
+            cur.execute(f"CREATE TABLE {schema}.summary ({SUMMARY_COLUMNS})")
             cur.execute(f"ALTER TABLE {new} RENAME TO {DATA_TABLE}")
             cur.execute(f"GRANT USAGE ON SCHEMA {schema} TO {READONLY_ROLE}")
             cur.execute(f"GRANT SELECT ON {schema}.{DATA_TABLE} TO {READONLY_ROLE}")
@@ -491,11 +514,12 @@ def drop_project_schema(schema: str) -> None:
 # ---------------------------------------------------------------------------
 def ingest_file(schema: str, contents: bytes, filename: str) -> Dict[str, Any]:
     """
-    Full in-memory ingestion. Returns {"row_count", "columns" (profile)}.
+    Full in-memory ingestion. Returns {"row_count", "raw_rows", "duplicate_rows", "columns" (profile)}.
     Raises IngestionError for problems the user should see.
     """
     df = read_file(contents, filename)
+    raw_rows = df.attrs["raw_rows"]
     df, profile = prepare_dataframe(df)
     rows = write_table(schema, df, profile)
     logger.info(f"Ingested {rows} rows x {len(profile)} cols into {schema}.{DATA_TABLE}")
-    return {"row_count": rows, "columns": profile}
+    return {"row_count": rows, "raw_rows": raw_rows, "duplicate_rows": int(df.duplicated().sum()), "columns": profile}

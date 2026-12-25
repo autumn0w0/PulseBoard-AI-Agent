@@ -8,6 +8,9 @@ has to fit in memory:
                    (all text,      (sample, then     (typed)    └───► COPY into
                     kept)           check every row)                  p_xxx.data
 
+Adding or updating rows (Merge) combines the raw copies of the old and new file and runs
+the same steps on the result, so types, counts and quality checks are right for all rows.
+
 Column names, the meaning of each column and the Postgres table are shared with
 the in-memory path in ingest.py.
 """
@@ -16,6 +19,8 @@ import csv
 import io
 import os
 import re
+import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -34,6 +39,7 @@ from pipelines.ingestion.ingest import (
     detect_semantic_from_stats,
     load_table,
     refine_semantic,
+    spreadsheet_to_tsv,
 )
 
 logger = get_logger(__name__)
@@ -210,6 +216,99 @@ def csv_to_raw(con: duckdb.DuckDBPyConnection, path: Path, raw: Path, names: Lis
             logger.info(f"CSV needs a more lenient read: {str(e).splitlines()[0]}")
 
 
+def read_to_raw(con: duckdb.DuckDBPyConnection, path: Path, file_type: str, raw: Path) -> Tuple[List[str], List[str]]:
+    """Any supported file → raw Parquet. Removes `path`. Returns (column names, names as written in the file)."""
+    if file_type not in ("csv", "tsv"):
+        tsv = path.with_suffix(".tsv")
+        spreadsheet_to_tsv(path, tsv)
+        path.unlink()
+        path, file_type = tsv, "tsv"
+    encoding = detect_encoding(path)
+    delimiter, originals, skip = read_header(path, file_type, encoding)
+    names = clean_column_names(originals)
+    originals = [o.strip() or n for o, n in zip(originals, names)]  # columns without a title
+    csv_to_raw(con, path, raw, names, delimiter, encoding, skip)
+    path.unlink()  # the Parquet copy holds the same values in a fraction of the space
+    return names, originals
+
+
+# ---------------------------------------------------------------------------
+# Combine with the rows that are already there
+# ---------------------------------------------------------------------------
+@dataclass
+class Merge:
+    """Add a file's rows to a project's data. With a key, rows with the same key are replaced."""
+    raw: Path                       # raw copy of the current data
+    columns: List[Dict[str, Any]]   # its column profile
+    row_count: int
+    key: Optional[str] = None
+
+
+def _key(col: str) -> str:
+    # Excel turns 1001 into 1001.0
+    return rf"regexp_replace({_norm(col)}, '^(-?\d+)\.0+$', '\1')"
+
+
+def _title_list(titles: List[str]) -> str:
+    return ", ".join(titles[:5]) + (f" and {len(titles) - 5} more" if len(titles) > 5 else "")
+
+
+def merge_raw(con: duckdb.DuckDBPyConnection, merge: Merge, base: Path, new: Path, names: List[str],
+              originals: List[str], out: Path) -> Tuple[List[str], List[str], Dict[str, int]]:
+    """Write old + new rows to `out`. Returns (names, originals, {"replaced", "rows_updated"})."""
+    titles = {c["name"]: c["original_name"] for c in merge.columns}
+    missing = [n for n in titles if n not in names]
+    extra = [n for n in names if n not in titles]
+    if len(missing) > len(titles) / 2:
+        raise IngestionError("This file doesn't match the current data: it's missing "
+                             f"{len(missing)} of {len(titles)} columns ({_title_list([titles[n] for n in missing])}).")
+    if merge.key and missing:  # replacing a row would wipe these values
+        raise IngestionError(f"To update rows, the file needs every column. Missing: {_title_list([titles[n] for n in missing])}.")
+    if len(titles) + len(extra) > MAX_COLUMNS:
+        raise IngestionError(f"Too many columns ({len(titles) + len(extra)}); the limit is {MAX_COLUMNS}.")
+
+    everything = list(titles) + extra
+    con.execute(f"CREATE OR REPLACE TEMP VIEW old_rows AS SELECT * FROM read_parquet({_lit(str(base))})")
+    con.execute(f"CREATE OR REPLACE TEMP VIEW new_rows AS SELECT * FROM read_parquet({_lit(str(new))}, file_row_number=true)")
+    keep_old = keep_new = ""
+    stats = {"replaced": 0, "rows_updated": 0}
+    if merge.key:
+        k = _key(merge.key)
+        # the last row wins when a key appears more than once in the file
+        con.execute(f"CREATE OR REPLACE TEMP TABLE new_keys AS SELECT {k} AS k, MAX(file_row_number) AS pos "
+                    f"FROM new_rows WHERE {k} IS NOT NULL GROUP BY 1")
+        if not con.execute("SELECT COUNT(*) FROM new_keys").fetchone()[0]:
+            raise IngestionError(f"\"{titles[merge.key]}\" is empty in this file, so rows can't be matched.")
+        stats["replaced"], stats["rows_updated"] = con.execute(
+            f"SELECT COUNT(*), COUNT(DISTINCT k) FROM (SELECT {k} AS k FROM old_rows) JOIN new_keys USING (k)").fetchone()
+        keep_old = f"WHERE {k} IS NULL OR {k} NOT IN (SELECT k FROM new_keys)"
+        keep_new = f"WHERE {k} IS NULL OR file_row_number IN (SELECT pos FROM new_keys)"
+
+    def pick(have) -> str:
+        return ", ".join(_ident(n) if n in have else f"NULL::VARCHAR AS {_ident(n)}" for n in everything)
+
+    _write_in_order(con, f"COPY (SELECT {pick(titles)} FROM old_rows {keep_old} UNION ALL "
+                         f"SELECT {pick(names)} FROM new_rows {keep_new}) "
+                         f"TO {_lit(str(out))} (FORMAT parquet, COMPRESSION zstd)")
+    by_name = dict(zip(names, originals))
+    return everything, [titles.get(n) or by_name[n] for n in everything], stats
+
+
+def check_types_kept(con: duckdb.DuckDBPyConnection, merge: Merge, types: Dict[str, Dict[str, Any]]) -> None:
+    """Refuse a file that would turn a number or date column into text: every chart on it would break."""
+    for c in merge.columns:
+        if c.get("semantic") not in ("measure", "time") or types[c["name"]]["dtype"] != "text" or c["dtype"] == "text":
+            continue
+        example = ""
+        if c["dtype"] in ("integer", "float"):
+            bad = con.execute(f"SELECT v FROM (SELECT {_norm(c['name'])} AS v FROM new_rows) "
+                              f"WHERE v IS NOT NULL AND {_number('v')} IS NULL LIMIT 1").fetchone()
+            example = f' such as "{bad[0][:40]}"' if bad else ""
+        kind = "numbers" if c["dtype"] in ("integer", "float") else "dates"
+        raise IngestionError(f"\"{c['original_name']}\" holds {kind}, but too many values in this file aren't{example}. "
+                             "Fix the file, or replace all data instead.")
+
+
 # ---------------------------------------------------------------------------
 # 3. Type detection: guess from a sample, then check the guess on every row
 # ---------------------------------------------------------------------------
@@ -319,6 +418,15 @@ def write_clean(con: duckdb.DuckDBPyConnection, names: List[str], types: Dict[st
                 types[c]["dtype"] = "date"
 
 
+def invalid_samples(con: duckdb.DuckDBPyConnection, names: List[str], types: Dict[str, Dict[str, Any]]) -> None:
+    """Keep the most common values that couldn't be read, to show the user."""
+    for i, c in enumerate(names):
+        if types[c].get("invalid_count"):
+            rows = con.execute(f"SELECT n{i} FROM (SELECT {_norm(c)} AS n{i} FROM raw) WHERE n{i} IS NOT NULL "
+                               f"AND ({types[c]['sql']}) IS NULL GROUP BY 1 ORDER BY COUNT(*) DESC, 1 LIMIT 5").fetchall()
+            types[c]["invalid_samples"] = [r[0][:80] for r in rows]
+
+
 # ---------------------------------------------------------------------------
 # 4. Column profile (same shape as ingest.profile_column)
 # ---------------------------------------------------------------------------
@@ -338,7 +446,7 @@ def profile_column(con: duckdb.DuckDBPyConnection, name: str, original: str, inf
         "null_count": row_count - filled, "distinct_count": distinct,
         **({"is_percent": True} if is_percent else {}),
         # values that were there but couldn't be read as this type (stored as NULL)
-        **({"invalid_count": info["invalid_count"]} if info.get("invalid_count") else {}),
+        **({k: info[k] for k in ("invalid_count", "invalid_samples")} if info.get("invalid_count") else {}),
         **detect_semantic_from_stats(name, dtype, stats, row_count, is_percent),
     }
     if filled and dtype in ("integer", "float"):
@@ -393,36 +501,48 @@ def copy_to_postgres(con: duckdb.DuckDBPyConnection, schema: str, profile: List[
 # Entry point
 # ---------------------------------------------------------------------------
 def ingest_delimited(schema: str, path: Path, file_type: str,
-                     progress: Optional[ProgressFn] = None) -> Dict[str, Any]:
+                     progress: Optional[ProgressFn] = None, merge: Optional[Merge] = None) -> Dict[str, Any]:
     """
-    Ingest a CSV / TSV file from disk. Returns {"row_count", "columns", "raw"} where raw is
-    the Parquet copy of the original values. Raises IngestionError for problems the user should see.
+    Ingest a CSV / TSV file from disk, or any supported file when it's merged into current data
+    (then "rows_added" and "rows_updated" are returned too). Returns {"row_count", "raw_rows", "duplicate_rows", "columns",
+    "raw"} where raw is the Parquet copy of the original values. Raises IngestionError for problems the user should see.
     """
     report = progress or (lambda pct, step: None)
     work = path.parent
     raw, clean = work / "raw.parquet", work / "clean.parquet"
 
     report(2, "Reading the file")
-    encoding = detect_encoding(path)
-    delimiter, originals, skip = read_header(path, file_type, encoding)
-    names = clean_column_names(originals)
-    originals = [o.strip() or n for o, n in zip(originals, names)]  # columns without a title
-
     con = duckdb.connect(config={"memory_limit": MEMORY_LIMIT, "temp_directory": str(work / "tmp"),
                                  "autoinstall_known_extensions": False})
     try:
         con.execute("SET TimeZone = 'UTC'")
-        csv_to_raw(con, path, raw, names, delimiter, encoding, skip)
-        path.unlink()  # raw.parquet holds the same values in a fraction of the space
+        merged: Dict[str, int] = {}
+        if merge:
+            new, base = work / "new.parquet", merge.raw
+            names, originals = read_to_raw(con, path, file_type, new)
+            report(12, "Combining with the current data")
+            if base.suffix != ".parquet":  # the current data came from Excel / JSON
+                copy, base = work / f"base{merge.raw.suffix}", work / "base.parquet"
+                shutil.copy(merge.raw, copy)
+                read_to_raw(con, copy, "spreadsheet", base)
+            names, originals, merged = merge_raw(con, merge, base, new, names, originals, raw)
+        else:
+            names, originals = read_to_raw(con, path, file_type, raw)
         con.execute(f"CREATE TEMP VIEW raw AS SELECT * FROM read_parquet({_lit(str(raw))})")
 
         report(25, "Detecting column types")
         row_count, types = detect_types(con, names)
         if not row_count:
             raise IngestionError("No data rows found in the file.")
+        if merge:
+            check_types_kept(con, merge, types)
 
         report(40, "Cleaning the data")
         write_clean(con, names, types, clean)
+        invalid_samples(con, names, types)
+        raw_rows = con.execute("SELECT COUNT(*) FROM raw").fetchone()[0]
+        unique_rows = con.execute(f"SELECT COUNT(*) FROM (SELECT hash({', '.join(map(_ident, names))}) AS h "
+                                  "FROM clean GROUP BY h)").fetchone()[0]
 
         profile = []
         for i, (name, original) in enumerate(zip(names, originals)):
@@ -436,5 +556,9 @@ def ingest_delimited(schema: str, path: Path, file_type: str,
     finally:
         con.close()
 
-    logger.info(f"Ingested {row_count} rows x {len(profile)} cols into {schema} ({encoding}, delimiter {delimiter!r})")
-    return {"row_count": row_count, "columns": profile, "raw": raw}
+    logger.info(f"Ingested {row_count} rows x {len(profile)} cols into {schema}")
+    if merge:  # rows that replaced an old one count as updated, the rest as added
+        merged = {"rows_updated": merged["rows_updated"],
+                  "rows_added": row_count - merge.row_count + merged["replaced"] - merged["rows_updated"]}
+    return {"row_count": row_count, "raw_rows": raw_rows, "duplicate_rows": row_count - unique_rows,
+            "columns": profile, "raw": raw, **merged}

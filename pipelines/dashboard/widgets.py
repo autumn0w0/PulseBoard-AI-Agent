@@ -28,7 +28,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
-from helpers.database.postgres import quote_ident, run_readonly_query
+from helpers.database.postgres import quote_ident
+from pipelines.dashboard.summaries import summarized_query
 
 CHART_TYPES = {"bar", "horizontal_bar", "line", "area", "pie", "scatter",
                "histogram", "heatmap", "map", "table"}
@@ -407,11 +408,10 @@ def to_json_value(v: Any) -> Any:
     return v
 
 
-def run_widget(schema: str, widget: Dict[str, Any]) -> Dict[str, Any]:
+def run_widget(schema: str, widget: Dict[str, Any], timeout_ms: Optional[int] = None) -> Dict[str, Any]:
     """Run a widget's SQL and return {"columns", "rows"} ready for the frontend."""
-    result = run_readonly_query(schema, widget["sql"], max_rows=5000)
-    rows = [[to_json_value(v) for v in r] for r in result["rows"]]
-    columns = result["columns"]
+    result = summarized_query(schema, widget["sql"], max_rows=5000, timeout_ms=timeout_ms)
+    columns, rows = result["columns"], result["rows"]
 
     if widget.get("type") == "pie":
         n = widget.get("limit") or 8
