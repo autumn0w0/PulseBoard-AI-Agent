@@ -513,6 +513,8 @@ def suggested_questions(columns: List[Dict[str, Any]], limit: int = 5) -> List[s
         out.append(f"Which {name(cats[0])} has the highest total {name(m)}?")
     if m and time_col:
         out.append(f"How has {name(m)} changed over time?")
+    elif time_col:
+        out.append("How has the number of records changed over time?")
     if m and labels:
         out.append(f"Top 10 {name(labels[0])} by {name(m)}")
     if m and len(cats) > 1:

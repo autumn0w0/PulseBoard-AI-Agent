@@ -12,6 +12,7 @@ Chart widget spec:
       "x": "region",            # category / time / geo / number column (per type)
       "y": "sales",             # measure column (null when agg == "count")
       "agg": "sum",             # sum | avg | count | count_distinct | min | max
+      "x_part": null,           # group a time column by "hour" (of day) or "weekday" instead of by period
       "series": null,           # optional second category (grouped bar / multi-line)
       "limit": 10,
       "sql": "...",             # filled in by compile_widget()
@@ -99,6 +100,11 @@ def is_time(col: Dict[str, Any]) -> bool:
     return col.get("semantic") == "time"
 
 
+def is_summable(col: Dict[str, Any]) -> bool:
+    """False for numbers where a total or average means nothing: ids and coordinates."""
+    return col.get("semantic") != "id" and col.get("geo_type") not in ("latitude", "longitude", "coordinate")
+
+
 def value_format(col: Optional[Dict[str, Any]], agg: str) -> str:
     """number | currency | percent — used by the frontend + Excel."""
     if agg in ("count", "count_distinct") or col is None:
@@ -142,6 +148,21 @@ def time_label_expr(col: Dict[str, Any], grain: str) -> str:
     fmt = {"day": "YYYY-MM-DD", "week": "\"Week of\" YYYY-MM-DD", "month": "Mon YYYY",
            "quarter": "YYYY \"Q\"Q", "year": "YYYY"}[grain]
     return f"to_char({e}, '{fmt}')"
+
+
+TIME_PARTS = {"hour": ("Hour of day", "to_char({q}, 'HH24:00')", "EXTRACT(hour FROM {q})"),
+              "weekday": ("Day of week", "to_char({q}, 'Dy')", "EXTRACT(isodow FROM {q})")}
+
+
+def _time_part(spec: Dict[str, Any], x: Dict[str, Any]) -> Optional[str]:
+    part = spec.get("x_part")
+    if not part:
+        return None
+    if part not in TIME_PARTS:
+        raise WidgetError(f"Unknown x_part: {part!r}")
+    if x["dtype"] != "datetime" and not (part == "weekday" and x["dtype"] == "date"):
+        raise WidgetError(f"{x['name']} has no {part}")
+    return part
 
 
 def agg_expr(agg: str, y: Optional[Dict[str, Any]]) -> str:
@@ -190,6 +211,10 @@ def compile_widget(spec: Dict[str, Any], columns: List[Dict[str, Any]]) -> Dict[
         raise WidgetError(f"Unknown y column: {spec.get('y')!r}")
     if agg != "count" and y is None:
         raise WidgetError("A measure column (y) is required unless agg is count")
+    if y is not None and agg in ("sum", "avg") and not is_summable(y):
+        raise WidgetError(f"{y['name']} is an identifier or coordinate, it can't be added up or averaged")
+    if spec.get("x_part") and wtype not in ("bar", "horizontal_bar", "pie"):
+        raise WidgetError(f"{wtype} charts can't group by {spec['x_part']}")
     out = {k: v for k, v in spec.items() if k not in ("sql", "encoding")}
     out["agg"] = agg
     value_name = "value"
@@ -202,7 +227,8 @@ def compile_widget(spec: Dict[str, Any], columns: List[Dict[str, Any]]) -> Dict[
         series = cols.get(spec.get("series")) if spec.get("series") else None
         if spec.get("series") and series is None:
             raise WidgetError(f"Unknown series column: {spec.get('series')!r}")
-        if wtype == "pie":
+        part = _time_part(spec, x)
+        if wtype == "pie" or part:
             series = None
         if series is not None:
             if series.get("semantic") not in GROUPABLE - {"time"} or series["name"] == x["name"]:
@@ -219,6 +245,13 @@ def compile_widget(spec: Dict[str, Any], columns: List[Dict[str, Any]]) -> Dict[
                 f"GROUP BY 1, 2 ORDER BY 1, 2"
             )
             out["series"] = series["name"]
+        elif part:
+            q = quote_ident(x["name"])
+            _, label, order = TIME_PARTS[part]
+            n = 24
+            sql = (f"SELECT {label.format(q=q)} AS label, {agg_expr(agg, y)} AS {value_name} FROM data "
+                   f"WHERE {q} IS NOT NULL GROUP BY {label.format(q=q)}, {order.format(q=q)} ORDER BY {order.format(q=q)}")
+            out["series"] = None
         else:
             n = _limit(spec, 8 if wtype == "pie" else 10, 50)
             fetch = 50 if wtype == "pie" else n   # pie: rest is folded into "Other"
@@ -230,8 +263,8 @@ def compile_widget(spec: Dict[str, Any], columns: List[Dict[str, Any]]) -> Dict[
             out["series"] = None
         out["limit"] = n
         encoding = {"x": "label", "y": value_name, "series": "series" if series is not None else None,
-                    "x_type": "time" if is_time(x) else "category", "format": fmt,
-                    "x_label": x["original_name"], "y_label": _y_label(y, agg)}
+                    "x_type": "time" if is_time(x) and not part else "category", "format": fmt,
+                    "x_label": TIME_PARTS[part][0] if part else x["original_name"], "y_label": _y_label(y, agg)}
 
     elif wtype in ("line", "area"):
         x = _col(cols, spec.get("x"), "x")
@@ -260,6 +293,8 @@ def compile_widget(spec: Dict[str, Any], columns: List[Dict[str, Any]]) -> Dict[
         yy = _col(cols, spec.get("y"), "y")
         if not (is_numeric(x) and is_numeric(yy)) or x["name"] == yy["name"]:
             raise WidgetError("scatter needs two different numeric columns")
+        if "id" in (x.get("semantic"), yy.get("semantic")):
+            raise WidgetError("identifiers can't be plotted as numbers")
         label = cols.get(spec.get("label")) if spec.get("label") else None
         label_sql = f", {quote_ident(label['name'])} AS label" if label else ""
         sql = (f"SELECT {quote_ident(x['name'])} AS x, {quote_ident(yy['name'])} AS y{label_sql} FROM data "
@@ -274,6 +309,8 @@ def compile_widget(spec: Dict[str, Any], columns: List[Dict[str, Any]]) -> Dict[
         x = _col(cols, spec.get("x") or spec.get("y"), "x")
         if not is_numeric(x):
             raise WidgetError("histogram needs a numeric column")
+        if not is_summable(x):
+            raise WidgetError(f"{x['name']} is an identifier or coordinate")
         bins = _limit(spec, 20, 50)
         q = quote_ident(x["name"])
         sql = (f"WITH r AS (SELECT MIN({q})::float8 AS lo, MAX({q})::float8 AS hi FROM data), "
@@ -308,6 +345,8 @@ def compile_widget(spec: Dict[str, Any], columns: List[Dict[str, Any]]) -> Dict[
         geo = x.get("geo_type")
         if x.get("semantic") != "geo":
             raise WidgetError(f"{x['name']} isn't a location column")
+        if geo == "coordinate":
+            raise WidgetError(f"{x['name']} isn't a latitude or longitude")
         if geo in ("latitude", "longitude"):
             lat = next((c for c in columns if c.get("geo_type") == "latitude"), None)
             lon = next((c for c in columns if c.get("geo_type") == "longitude"), None)

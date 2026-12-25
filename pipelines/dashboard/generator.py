@@ -8,6 +8,7 @@ Dashboard generator.
 The plan only says WHAT to show; widgets.py writes the SQL. If the LLM call
 fails or returns junk, a rule-based plan is used, so a dashboard is always made.
 """
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -25,7 +26,15 @@ from pipelines.dashboard.kpis import (
     evaluate_candidates,
     run_kpi,
 )
-from pipelines.dashboard.widgets import WidgetError, compile_widget, run_widget, unit_scale
+from pipelines.dashboard.widgets import (
+    WidgetError,
+    compile_widget,
+    is_time,
+    run_widget,
+    time_grain,
+    unit_scale,
+)
+from pipelines.ingestion.ingest import refine_semantic
 
 logger = get_logger(__name__)
 
@@ -43,6 +52,8 @@ def _column_stats(c: Dict[str, Any]) -> str:
     parts = [f"{c.get('distinct_count', '?')} distinct", f"{c.get('null_count', 0)} empty"]
     if c.get("min") is not None:
         parts.append(f"range {c['min']} → {c['max']}")
+    if is_time(c):
+        parts.append(f"charts group it by {time_grain(c)}")
     if c.get("top_values"):
         parts.append("top: " + ", ".join(f"{t['value']} ({t['count']})" for t in c["top_values"][:5]))
     elif c.get("sample_values"):
@@ -113,6 +124,8 @@ def rules_plan(columns: List[Dict[str, Any]], kpis: List[Dict[str, Any]]) -> Dic
         if cats and m1:
             charts.append({"type": "line", "x": t["name"], "y": y1, "agg": agg1, "series": cats[0]["name"],
                            "title": f"{m1['original_name']} over time by {cats[0]['original_name']}"})
+        if t["dtype"] == "datetime":
+            charts.append({"type": "bar", "x": t["name"], "x_part": "hour", "agg": "count", "title": "Records by hour of day"})
     for c in cats[:2]:
         charts.append({"type": "bar", "x": c["name"], "y": y1, "agg": agg1,
                        "title": f"{m1['original_name'] if m1 else 'Records'} by {c['original_name']}"})
@@ -145,8 +158,55 @@ def rules_plan(columns: List[Dict[str, Any]], kpis: List[Dict[str, Any]]) -> Dic
 # ---------------------------------------------------------------------------
 # Build
 # ---------------------------------------------------------------------------
+_GRAIN_WORDS = {"day": "daily", "week": "weekly", "month": "monthly", "quarter": "quarterly", "year": "yearly"}
+_GRAIN_RE = re.compile(r"\b(daily|weekly|monthly|quarterly|yearly|annual)\b", re.I)
+
+
+def _fix_grain_words(w: Dict[str, Any], columns: List[Dict[str, Any]]) -> None:
+    """The AI may call a chart "daily" when its points are months. Say what the chart really shows."""
+    x = next((c for c in columns if c["name"] == w.get("x")), None)
+    if not x or not is_time(x) or w.get("x_part"):
+        return
+    right = _GRAIN_WORDS[time_grain(x)]
+    headers = " ".join(str(c.get("original_name")) for c in columns).lower()
+
+    def swap(m: re.Match) -> str:
+        word = m.group(0)
+        if word.lower() in headers:  # part of a column's name, e.g. "Daily Active Users"
+            return word
+        return right.capitalize() if word[0].isupper() else right
+
+    for key in ("title", "description"):
+        if w.get(key):
+            w[key] = _GRAIN_RE.sub(swap, w[key])
+
+
+def _weak_chart(w: Dict[str, Any], rows: List[List[Any]], shown: List[Tuple[Dict[str, Any], Dict[str, Any]]]) -> Optional[str]:
+    """
+    Why a breakdown isn't worth showing, or None. Otherwise remembers it in `shown`.
+      - one value is nearly everything (a 99% "Closed" donut)
+      - it repeats a breakdown by another column (city vs borough)
+    """
+    if w["type"] not in ("bar", "horizontal_bar", "pie", "table") or w.get("series") or w["agg"] not in ("count", "sum"):
+        return None
+    values = {str(r[0]).strip().lower(): r[1] for r in rows if isinstance(r[1], (int, float))}
+    total = sum(values.values())
+    if total <= 0 or min(values.values()) < 0:
+        return None
+    if w["type"] != "table" and max(values.values()) > 0.95 * total:
+        return "one value makes up almost everything"
+    for other, seen in shown:
+        if (other["x"], other.get("x_part")) == (w["x"], w.get("x_part")) or (other["agg"], other.get("y")) != (w["agg"], w.get("y")):
+            continue
+        same = sum(v for k, v in values.items() if k in seen and abs(v - seen[k]) <= 0.02 * max(v, seen[k]))
+        if same > 0.5 * total:
+            return f"nearly the same as {other['title']}"
+    shown.append((w, values))
+    return None
+
+
 def _chart_key(w: Dict[str, Any]) -> Tuple:
-    return (w["type"], w.get("x"), w.get("y"), w.get("agg"), w.get("series"))
+    return (w["type"], w.get("x"), w.get("x_part"), w.get("y"), w.get("agg"), w.get("series"))
 
 
 def _materialise(schema: str, plan: Dict[str, Any], columns: List[Dict[str, Any]],
@@ -170,11 +230,11 @@ def _materialise(schema: str, plan: Dict[str, Any], columns: List[Dict[str, Any]
             break
 
     charts: List[Dict[str, Any]] = []
-    seen = set()
+    seen, shown = set(), []
     for spec in plan.get("charts") or []:
         if not isinstance(spec, dict):
             continue
-        clean = {k: spec.get(k) for k in ("type", "title", "description", "x", "y", "agg", "series", "limit", "label")}
+        clean = {k: spec.get(k) for k in ("type", "title", "description", "x", "x_part", "y", "agg", "series", "limit", "label")}
         clean["title"] = (clean.get("title") or "Untitled chart")[:80]
         try:
             w = compile_widget(clean, columns)
@@ -192,6 +252,10 @@ def _materialise(schema: str, plan: Dict[str, Any], columns: List[Dict[str, Any]
         if len(data["rows"]) < min_rows:
             problems.append(f"{w['title']}: not enough data")
             continue
+        if weak := _weak_chart(w, data["rows"], shown):
+            problems.append(f"{w['title']}: {weak}")
+            continue
+        _fix_grain_words(w, columns)
         seen.add(_chart_key(w))
         charts.append(w)
         if len(charts) >= MAX_CHARTS:
@@ -269,8 +333,11 @@ def generate_dashboard(project_id, progress: Optional[ProgressFn] = None) -> Dic
         if not project or not project.dataset:
             raise ValueError("Project has no uploaded data")
         schema = project.schema_name
-        columns = project.dataset.columns
         row_count = project.dataset.row_count
+        # data uploaded before a rule existed gets it on the next build
+        columns = [refine_semantic(c, row_count) for c in project.dataset.columns]
+        if columns != project.dataset.columns:
+            project.dataset.columns = columns
         meta = {"name": project.name, "domain": project.domain}
         project.status = "processing"
 

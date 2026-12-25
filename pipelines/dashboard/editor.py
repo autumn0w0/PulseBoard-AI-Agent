@@ -226,7 +226,7 @@ def compatible_types(w: Dict[str, Any], columns: List[Dict[str, Any]],
 
 
 def _retype_spec(w: Dict[str, Any], new_type: str) -> Dict[str, Any]:
-    spec = {k: w.get(k) for k in ("type", "title", "description", "x", "y", "agg", "series", "limit", "label")}
+    spec = {k: w.get(k) for k in ("type", "title", "description", "x", "x_part", "y", "agg", "series", "limit", "label")}
     spec["type"] = new_type
     if "pie" in (new_type, w.get("type")):  # pie = top 8 + Other; others keep their own default
         spec["limit"] = None

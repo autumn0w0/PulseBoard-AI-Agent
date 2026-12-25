@@ -7,6 +7,7 @@ thread pool, so DB/pandas work doesn't block the event loop.
 TODO(phase 4): replace user_id-in-request with JWT auth.
 """
 import re
+import shutil
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
@@ -16,8 +17,8 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import select
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from helpers.database.pg_models import ChatMessage, Dataset, Project, User
-from helpers.jobs import get_job, start_job
+from helpers.database.pg_models import Project, User
+from helpers.jobs import JobCancelled, JobConflict, active_job, get_job, job_out, start_job
 from helpers.database.postgres import get_session, run_readonly_query
 from helpers.logger import get_logger
 from pipelines.analyst.agent import (
@@ -31,12 +32,15 @@ from pipelines.analyst.agent import (
 from pipelines.dashboard.editor import PALETTES, EditError, apply_ops, palette_colors
 from pipelines.dashboard.export import build_workbook
 from pipelines.dashboard.generator import generate_dashboard, render_dashboard
-from pipelines.ingestion.ingest import (
-    MAX_UPLOAD_BYTES,
-    IngestionError,
-    drop_project_schema,
-    ingest_file,
+from pipelines.ingestion.ingest import IngestionError, drop_project_schema
+from pipelines.ingestion.storage import (
+    MAX_SPREADSHEET_MB,
+    MAX_UPLOAD_MB,
+    check_upload,
+    delete_project_files,
+    save_upload,
 )
+from pipelines.ingestion.upload_job import run_upload
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api")
@@ -200,7 +204,10 @@ def get_project(project_id: uuid.UUID):
     with get_session() as s:
         project = _get_project(s, project_id)
         project.last_used_at = datetime.now(timezone.utc)
-        return {"status": "success", "project": project_out(project)}
+        out = project_out(project)
+    job = active_job(project_id)
+    # lets the UI pick the progress bar up again after a page reload
+    return {"status": "success", "project": {**out, "active_job": job_out(job) if job else None}}
 
 
 @router.delete("/projects/{project_id}", tags=["Projects"])
@@ -210,6 +217,7 @@ def delete_project(project_id: uuid.UUID):
         schema = project.schema_name
         s.delete(project)
     drop_project_schema(schema)
+    delete_project_files(schema)
     logger.info(f"Deleted project {project_id} and schema {schema}")
     return {"status": "success", "project_id": str(project_id)}
 
@@ -217,49 +225,47 @@ def delete_project(project_id: uuid.UUID):
 # ---------------------------------------------------------------------------
 # Data upload
 # ---------------------------------------------------------------------------
-@router.post("/projects/{project_id}/upload", tags=["Data"])
+BUSY = "This project is still processing. Wait for it to finish, then try again."
+
+
+@router.get("/config", tags=["System"])
+def get_config():
+    """Limits the UI shows and checks before uploading."""
+    return {"status": "success", "max_upload_mb": MAX_UPLOAD_MB,
+            "max_spreadsheet_mb": min(MAX_SPREADSHEET_MB, MAX_UPLOAD_MB)}
+
+
+@router.post("/projects/{project_id}/upload", tags=["Data"], status_code=202)
 def upload_data(project_id: uuid.UUID, file: UploadFile = File(...),
-                generate_dashboard: bool = Query(True, description="Start building the dashboard right away")):
+                generate_dashboard: bool = Query(True, description="Build the dashboard after loading the data")):
     """
     Upload CSV / TSV / Excel / JSON. Replaces any previous data in the project.
-    Detects column types, stores the data as a real Postgres table and returns
-    the column profile + first rows. By default also starts dashboard generation
-    in the background — poll `GET /api/jobs/{job_id}`.
+    The file is saved, then loaded (types detected, stored as a real Postgres table) and turned
+    into a dashboard in the background — poll `GET /api/jobs/{job_id}`. If the file can't be
+    loaded the job fails with the reason and the previous data stays.
     """
-    contents = file.file.read(MAX_UPLOAD_BYTES + 1)
+    filename = (file.filename or "upload")[-255:]
     with get_session() as s:
-        project = _get_project(s, project_id)
-        schema = project.schema_name
-
+        schema = _get_project(s, project_id).schema_name
+    if active_job(project_id):
+        raise HTTPException(409, BUSY)
     try:
-        result = ingest_file(schema, contents, file.filename or "upload")
+        check_upload(filename, file.size)
+        path = save_upload(schema, file.file, filename)
     except IngestionError as e:
         raise HTTPException(400, str(e))
 
-    with get_session() as s:
-        project = _get_project(s, project_id)
-        if project.dataset:
-            s.delete(project.dataset)
-            s.flush()
-        project.dataset = Dataset(
-            filename=file.filename or "upload",
-            row_count=result["row_count"],
-            columns=result["columns"],
-        )
-        project.status = "uploaded"
-        project.last_used_at = datetime.now(timezone.utc)
-        # old answers (and their SQL) were about the previous file
-        s.query(ChatMessage).filter(ChatMessage.project_id == project_id).delete()
-
-    job = start_job(project_id, "dashboard", generate_dashboard_job) if generate_dashboard else None
-    return {
-        "status": "success",
-        "project_id": str(project_id),
-        "row_count": result["row_count"],
-        "columns": result["columns"],
-        "preview": result["preview"],
-        "job": job,
-    }
+    try:
+        job = start_job(project_id, "upload", reuse=False, fn=lambda pid, progress: run_upload(
+            pid, schema, path, filename, generate_dashboard, progress))
+    except Exception as e:
+        shutil.rmtree(path.parent, ignore_errors=True)
+        if isinstance(e, JobConflict):
+            raise HTTPException(409, BUSY)
+        if isinstance(e, JobCancelled):
+            raise HTTPException(404, "Project not found")
+        raise
+    return {"status": "accepted", "project_id": str(project_id), "job": job}
 
 
 @router.get("/projects/{project_id}/dataset", tags=["Data"])
@@ -293,7 +299,10 @@ def regenerate_dashboard(project_id: uuid.UUID):
         project = _get_project(s, project_id)
         if not project.dataset:
             raise HTTPException(400, "Upload data before generating a dashboard")
-    return {"status": "accepted", "job": start_job(project_id, "dashboard", generate_dashboard_job)}
+    try:
+        return {"status": "accepted", "job": start_job(project_id, "dashboard", generate_dashboard_job)}
+    except JobConflict:
+        raise HTTPException(409, BUSY)
 
 
 @router.get("/jobs/{job_id}", tags=["Dashboard"])

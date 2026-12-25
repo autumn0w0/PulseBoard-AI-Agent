@@ -5,6 +5,7 @@ PulseBoard API server.
     open http://localhost:8000/docs   # interactive API docs
 """
 import os
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from dotenv import load_dotenv
@@ -14,14 +15,28 @@ from sqlalchemy import text
 
 from ai_agents.api.routes import router
 from helpers.database.postgres import get_engine
+from helpers.jobs import recover_interrupted_jobs
 from helpers.logger import get_logger
+from pipelines.ingestion.storage import clean_leftovers
 
 load_dotenv()
 logger = get_logger(__name__)
 
 VERSION = "3.0.0"
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    try:
+        recover_interrupted_jobs()
+        clean_leftovers()
+    except Exception as e:  # still start, so /health can say what's wrong
+        logger.error(f"Startup clean-up skipped: {e}")
+    yield
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="PulseBoard API",
     version=VERSION,
     description="Upload data → instant dashboard → ask an AI data analyst",

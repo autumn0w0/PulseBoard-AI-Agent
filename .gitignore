@@ -32,3 +32,5 @@ Thumbs.db
 
 .__pycache__
 .pyc
+# Uploaded files (raw copies and work folders)
+storage/

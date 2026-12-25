@@ -18,6 +18,7 @@ First rows:
 - Use only the column names listed above. Quote a name with double quotes only if needed.
 - Matching text the user typed: use ILIKE (e.g. country ILIKE 'usa') unless the exact value appears in the stats above.
 - Round averages / ratios with ROUND(x::numeric, 2). Percent columns are stored as fractions (0.25 = 25%).
+- Never SUM or AVG a column whose meaning is id, or a coordinate. "How many" / "volume" = COUNT(*).
 - Ignore NULLs in groupings (WHERE col IS NOT NULL).
 - Rankings / breakdowns: ORDER BY the value and LIMIT (default 10, max 50). Trends: GROUP BY period ORDER BY period.
 - Time trends on a date column: date_trunc('month', col)::date (or week/quarter/year to suit the range). A year stored as integer is used as is.

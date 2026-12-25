@@ -31,6 +31,7 @@ Return ONE JSON object:
       "title": "<max 50 chars>",
       "description": "<one sentence: what this chart shows or the insight to look for>",
       "x": "<column name>",
+      "x_part": "<null, or hour | weekday: group a time column by hour of day / day of week (bar only)>",
       "y": "<measure column name, or null when agg is count>",
       "agg": "sum | avg | count | count_distinct | min | max",
       "series": "<optional second column or null>",
@@ -48,12 +49,16 @@ Return ONE JSON object:
   - line / area: x must be a time column. Optional series = a category column (max 5 lines).
   - bar / horizontal_bar: x = category, label, geo or time column. Use horizontal_bar for long names or top-N rankings (limit 10).
     Optional series = another category for grouped bars.
-  - pie: x = category with few values (2–8). Only for parts of a whole.
+  - bar with x_part: shows when things happen. "hour" needs a datetime column; "weekday" works for date and datetime.
+    Consider one when each row is an event (request, order, visit).
+  - pie: x = category with few values (2–8). Only for parts of a whole. Not when one value is over 90% of the rows.
   - scatter: x and y = two different numeric measure columns.
   - histogram: x = one numeric measure column (distribution).
   - heatmap: x and series = two different category/time columns, y = measure.
   - map: x = geo column (country/state/city). Include one if a country or state column exists.
   - table: x = label/category column, y = measure — a top-N ranking table.
 - Use "avg" (not "sum") for ratings, percentages, prices per unit, scores.
-- Never use id columns. Don't repeat the same x + y + agg twice.
+- Never use id columns or coordinates as y. To measure volume use agg "count" with y null.
+- Don't repeat the same x + y + agg twice, and don't chart two columns that say the same thing (e.g. city and borough).
+- Time titles must match how the column is grouped (see "charts group it by"): don't write "Daily" for monthly points.
 - Order charts from most to least important. Return JSON only.

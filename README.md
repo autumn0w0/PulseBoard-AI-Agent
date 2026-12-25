@@ -84,6 +84,10 @@ cd PulseBoard-UI && npm run dev
 | `DATABASE_URL` | `postgresql+psycopg://pulseboard:pulseboard@localhost:5434/pulseboard` | |
 | `POSTGRES_USER` / `_PASSWORD` / `_DB` / `_PORT` | `pulseboard` / `pulseboard` / `pulseboard` / `5434` | used by `docker compose` |
 | `QUERY_TIMEOUT_MS` | `10000` | time limit for any chart / KPI / chat query |
+| `MAX_UPLOAD_MB` | `2048` | size limit for CSV / TSV |
+| `MAX_SPREADSHEET_MB` | `50` | size limit for Excel / JSON (opened in memory) |
+| `INGEST_MEMORY_LIMIT` | `1GB` | memory DuckDB may use per upload; beyond that it uses the disk |
+| `STORAGE_DIR` | `./storage` | raw copies of uploads |
 | `REDIS_PORT`, `REDIS_URL` | `6390` | started by Docker, not used by the code yet (jobs run in-process) |
 | `LOG_LEVEL`, `DEBUG` | `info`, `true` | |
 
@@ -119,9 +123,21 @@ docker compose down -v              # delete everything INCLUDING all data
 
 ### 1. Upload → typed table
 
-`pipelines/ingestion/ingest.py`: CSV, TSV, Excel, JSON (≤ 50 MB) → cleaned column names → type detection
-(integer, float, boolean, date, text) → meaning of each column (measure, category, time, geo, label, id, free text;
-currency / percent hints) → copied into Postgres as a real table.
+`pipelines/ingestion/` — runs as a background job with progress. The current data and dashboard stay until the new file has
+loaded, so a file that can't be read changes nothing.
+
+- **CSV / TSV, up to 2 GB** (`bulk.py`): the upload is saved in chunks, then DuckDB works on it from disk:
+  1. **Raw** — the file as received, every value as text, kept as `storage/<schema>/raw.parquet`
+  2. **Transform** — types are guessed from a sample, then checked on every row: numbers (`$1,234`, `12%`, `(45)`), booleans,
+     dates (one day/month order per column), blanks → NULL
+  3. **Load** — streamed into Postgres with `COPY`, swapped in for the old table in one transaction
+- **Excel / JSON, up to 50 MB** (`ingest.py`): the same steps in memory with pandas.
+
+Both give each column a meaning (measure, category, time, geo, label, id, free text; currency / percent hints).
+A column becomes a number or date when at least 95% of its values parse; the profile's `invalid_count` says how many didn't.
+
+Measured on NYC 311 data (53 columns, 4 cores): 225 MB / 365k rows → dashboard in about 12 s;
+900 MB / 1.46M rows → loaded in about 30 s with a 650 MB memory peak.
 
 ### 2. AI-built dashboard
 
@@ -132,7 +148,8 @@ currency / percent hints) → copied into Postgres as a real table.
 2. **Plan** (`generator.py` + `prompts/dashboard_plan.jinja`) — one Gemini call picks 4-8 KPI cards and 6-10 charts
    (type, columns, aggregation). The AI never writes dashboard SQL.
 3. **Compile + validate** (`widgets.py`) — each chart becomes SQL using only real column names, is run read-only, and is
-   dropped if invalid or empty. If Gemini fails, a rule-based plan is used — a dashboard is always produced.
+   dropped if invalid or empty, if one value is over 95% of it, or if it repeats another chart (city vs borough).
+   Ids and coordinates are never added up. If Gemini fails, a rule-based plan is used — a dashboard is always produced.
 4. **Layout** — one-screen "bento" grid: KPI row, a wide trend chart, charts three per row, map and table last.
 
 Chart types: `bar`, `horizontal_bar`, `line`, `area`, `pie`, `scatter`, `histogram`, `heatmap`, `map`, `table` + `kpi` cards.
@@ -177,9 +194,10 @@ Interactive docs with request/response examples: **http://localhost:8000/docs**
 | GET | `/api/users/{user_id}/projects` | user's projects (most recent first) |
 | POST | `/api/projects` | create project |
 | GET / DELETE | `/api/projects/{project_id}` | get / delete project (deletes its data) |
-| POST | `/api/projects/{project_id}/upload` | upload a file; starts the dashboard job → `job` |
+| POST | `/api/projects/{project_id}/upload` | upload a file; loads it and builds the dashboard in background → `job` |
 | GET | `/api/projects/{project_id}/dataset` | column profile + preview rows |
 | POST | `/api/projects/{project_id}/dashboard/generate` | (re)build the dashboard in background → `job` |
+| GET | `/api/config` | upload limits |
 | GET | `/api/jobs/{job_id}` | job progress: `status` queued/running/done/failed, `progress` 0-100, `step` |
 | GET | `/api/projects/{project_id}/dashboard` | widgets with live data, `theme`, `palettes`, `can_undo` (`?debug=true` adds SQL) |
 | POST | `/api/projects/{project_id}/dashboard/edit` | personalise: `{"ops": [...]}` (see below) |
@@ -233,7 +251,10 @@ helpers/
   llm/config.yml         which models
   jobs.py                background jobs with progress
 pipelines/
-  ingestion/ingest.py    file → typed Postgres table + column profile
+  ingestion/bulk.py      CSV / TSV of any size → Parquet → typed Postgres table + column profile (DuckDB)
+  ingestion/ingest.py    the same for Excel / JSON (pandas) + shared column rules and Postgres load
+  ingestion/storage.py   files on disk: limits, chunked save, raw copies
+  ingestion/upload_job.py  background job: load, then build the dashboard
   dashboard/             kpis.py, widgets.py (spec → SQL), generator.py, editor.py (personalisation), export.py
   analyst/               agent.py (chat), sql_guard.py (SQL safety check)
 migrations/              Alembic migrations
@@ -245,7 +266,7 @@ docs/ROADMAP.md          product plan and phases
 
 ```bash
 pip install pytest
-python -m pytest tests          # SQL guard, dashboard editor, chat edit flow — no database or API key needed
+python -m pytest tests          # ingestion, SQL guard, dashboard editor, chat edit flow — no database or API key needed
 python -m tests.call_llm_example  # live LLM smoke test (needs GEMINI_API_KEY)
 ```
 
@@ -270,4 +291,5 @@ alembic upgrade head
 ## Known limitations
 
 - **No real authentication yet** — the API trusts the user / project ids it's sent. Run it locally only, don't expose it to the internet. JWT auth is the next phase (see `docs/ROADMAP.md`).
-- Background jobs run in the API process; restarting the API cancels a dashboard that's being built (just press Regenerate).
+- Background jobs run in the API process; restarting the API stops them. They are marked as failed on the next start; upload again or press Regenerate.
+- Excel export includes the first 100,000 rows and needs a lot of memory for wide tables (about 2 GB for 100,000 rows × 53 columns).

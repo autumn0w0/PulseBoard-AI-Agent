@@ -93,19 +93,16 @@ def run_readonly_query(
             conn.execute(text(f"SET LOCAL ROLE {READONLY_ROLE}"))
             conn.execute(text(f"SET LOCAL search_path TO {schema}"))
             conn.execute(text(f"SET LOCAL statement_timeout = {int(timeout_ms)}"))
-            result = conn.execute(text(sql), params or {})
+            # big tables: always scan from the first row, so "the first N rows" means that
+            conn.execute(text("SET LOCAL synchronize_seqscans = off"))
+            # limit in the database: the driver would otherwise load the whole result into memory
+            limited = f"SELECT * FROM (\n{sql.strip().rstrip(';')}\n) AS q LIMIT {int(max_rows) + 1}"
+            result = conn.execute(text(limited), params or {})
             columns = list(result.keys())
-            rows = result.fetchmany(max_rows + 1)
+            rows = result.fetchall()
     truncated = len(rows) > max_rows
     return {
         "columns": columns,
         "rows": [list(r) for r in rows[:max_rows]],
         "truncated": truncated,
     }
-
-
-def grant_reader_on_schema(conn, schema: str) -> None:
-    """Allow the read-only role to SELECT from a project schema."""
-    validate_schema_name(schema)
-    conn.execute(text(f"GRANT USAGE ON SCHEMA {schema} TO {READONLY_ROLE}"))
-    conn.execute(text(f"GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {READONLY_ROLE}"))

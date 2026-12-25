@@ -8,20 +8,24 @@ Ingestion: uploaded file → typed Postgres table + column profile.
 
 The profile is what the dashboard generator and the analyst bot read to
 understand the data (no LLM needed for this step).
+
+This module opens the whole file in memory and handles Excel and JSON. CSV and
+TSV, which can be much bigger, go through bulk.py; both share the column naming,
+the column meanings and the Postgres load defined here.
 """
 import io
 import re
 import unicodedata
 import warnings
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
 from sqlalchemy import text
 
 from helpers.database.postgres import (
+    READONLY_ROLE,
     get_engine,
-    grant_reader_on_schema,
     quote_ident,
     validate_schema_name,
 )
@@ -29,7 +33,6 @@ from helpers.logger import get_logger
 
 logger = get_logger(__name__)
 
-MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_COLUMNS = 300
 DATA_TABLE = "data"
 
@@ -86,8 +89,6 @@ def detect_file_type(filename: str) -> str:
 def read_file(contents: bytes, filename: str) -> pd.DataFrame:
     if not contents:
         raise IngestionError("The file is empty.")
-    if len(contents) > MAX_UPLOAD_BYTES:
-        raise IngestionError(f"File is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
 
     ftype = detect_file_type(filename)
     buf = io.BytesIO(contents)
@@ -160,10 +161,14 @@ def _normalize_nulls(s: pd.Series) -> pd.Series:
     # Works for both object dtype and pandas' newer string dtype
     if pd.api.types.is_object_dtype(s) or pd.api.types.is_string_dtype(s):
         s = s.astype(object)
-        stripped = s.map(lambda v: v.strip() if isinstance(v, str) else v)
-        return stripped.map(
-            lambda v: None if (isinstance(v, str) and v.lower() in _NULL_STRINGS) else v
-        )
+        def norm(v: Any) -> Any:
+            if isinstance(v, str):
+                v = v.strip()
+                return None if v.lower() in _NULL_STRINGS else v
+            return None if pd.api.types.is_scalar(v) and pd.isna(v) else v
+
+        # build an object column by hand: .map() would turn None back into NaN, stored as the text "nan"
+        return pd.Series([norm(v) for v in s], index=s.index, dtype=object, name=s.name)
     return s
 
 
@@ -258,8 +263,23 @@ def convert_column(s: pd.Series) -> Tuple[pd.Series, str, Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 def detect_semantic(name: str, dtype: str, s: pd.Series, row_count: int,
                     is_percent: bool = False) -> Dict[str, Any]:
+    stats: Dict[str, Any] = {"distinct": int(s.nunique(dropna=True)), "avg_len": 0.0, "code_share": 0.0}
+    txt = s.dropna().astype(str)
+    if dtype == "text" and len(txt):
+        stats["avg_len"] = txt.str.len().mean()
+        stats["code_share"] = (txt.str.contains(r"\d") & ~txt.str.contains(" ")).mean()
+    return detect_semantic_from_stats(name, dtype, stats, row_count, is_percent)
+
+
+def detect_semantic_from_stats(name: str, dtype: str, stats: Dict[str, Any], row_count: int,
+                               is_percent: bool = False) -> Dict[str, Any]:
+    """
+    stats: distinct   – number of different values
+           avg_len    – average text length
+           code_share – share of values that look like codes (a digit, no spaces)
+    """
     tokens = set(name.split("_"))
-    distinct = int(s.nunique(dropna=True))
+    distinct, avg_len = stats["distinct"], stats["avg_len"]
     out: Dict[str, Any] = {}
 
     geo = next((_GEO_HINTS[t] for t in tokens if t in _GEO_HINTS), None)
@@ -272,9 +292,7 @@ def detect_semantic(name: str, dtype: str, s: pd.Series, row_count: int,
     is_id_name = name == "id" or name.endswith("_id") or bool(tokens & {"uuid", "sku"})
     if not is_id_name and dtype == "text" and row_count > 20 and distinct == row_count:
         # every value unique: codes like "ORD-00012" are ids, names like "The Dark Knight" are labels
-        txt = s.dropna().astype(str)
-        looks_like_code = (txt.str.contains(r"\d") & ~txt.str.contains(" ")).mean() > 0.8
-        is_id_name = looks_like_code and txt.str.len().mean() < 40
+        is_id_name = stats["code_share"] > 0.8 and avg_len < 40
     if is_id_name:
         return {"semantic": "id"}
 
@@ -295,12 +313,37 @@ def detect_semantic(name: str, dtype: str, s: pd.Series, row_count: int,
         return out
 
     # text
-    avg_len = s.dropna().astype(str).str.len().mean() if distinct else 0
     if distinct <= max(50, int(0.05 * row_count)) and avg_len < 60:
         return {"semantic": "category"}
     if avg_len >= 60:
         return {"semantic": "free_text"}
     return {"semantic": "label"}  # high-cardinality names (movie title, customer name)
+
+
+def refine_semantic(col: Dict[str, Any], row_count: int) -> Dict[str, Any]:
+    """
+    Numbers that must never be added up: identifiers ("unique_key", row numbers) and map
+    coordinates. Works on a finished column profile, so it can also update stored ones.
+    """
+    if col.get("semantic") != "measure":
+        return col
+    tokens = col["name"].split("_")
+    if set(tokens) & {"coordinate", "coordinates", "coord", "coords"}:
+        role = {"semantic": "geo", "geo_type": "coordinate"}
+    elif col["dtype"] == "integer" and _is_identifier(col, tokens[-1], row_count - col.get("null_count", 0)):
+        role = {"semantic": "id"}
+    else:
+        return col
+    return {**{k: v for k, v in col.items() if k != "unit_hint"}, **role}
+
+
+def _is_identifier(col: Dict[str, Any], last_word: str, filled: int) -> bool:
+    if last_word in ("key", "code", "ref"):
+        return True
+    if col.get("distinct_count") != filled or filled <= 20:
+        return False
+    # every value is different: a number by name, or a gap-free run such as 1, 2, 3 …
+    return last_word in ("no", "nr", "number") or col["max"] - col["min"] + 1 == filled
 
 
 def _json_safe(v: Any) -> Any:
@@ -355,7 +398,7 @@ def profile_column(name: str, original: str, dtype: str, s: pd.Series,
     prof["sample_values"] = [_json_safe(v) for v in samples.tolist()]
     if dtype == "date" and len(non_null):
         prof["min"], prof["max"] = (str(prof["min"])[:10], str(prof["max"])[:10])
-    return _deep_json_safe(prof)
+    return refine_semantic(_deep_json_safe(prof), row_count)
 
 
 def prepare_dataframe(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[Dict[str, Any]]]:
@@ -390,33 +433,50 @@ def _to_copy_value(v: Any, dtype: str) -> Any:
     return str(v)
 
 
-def write_table(schema: str, df: pd.DataFrame, profile: List[Dict[str, Any]]) -> int:
-    """(Re)create <schema>.data and bulk-load it. Returns rows written."""
+def load_table(schema: str, profile: List[Dict[str, Any]], feed: Callable[[Any], None],
+               copy_options: str = "") -> None:
+    """
+    Fill <schema>.data. `feed` gets the psycopg COPY object and writes all rows to it.
+
+    Rows go into a new table that replaces the old one at the end, in one transaction:
+    queries keep working on the old data during a long load, and a failed load changes nothing.
+    """
     validate_schema_name(schema)
     cols_sql = ", ".join(f"{quote_ident(c['name'])} {c['pg_type']}" for c in profile)
     col_list = ", ".join(quote_ident(c["name"]) for c in profile)
-    dtypes = [c["dtype"] for c in profile]
+    options = f" WITH ({copy_options})" if copy_options else ""
+    new = f"{schema}.{DATA_TABLE}_new"
 
-    engine = get_engine()
-    raw = engine.raw_connection()  # psycopg3 connection → fast COPY
+    raw = get_engine().raw_connection()  # psycopg3 connection → fast COPY
     try:
         with raw.cursor() as cur:
             cur.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+            cur.execute(f"DROP TABLE IF EXISTS {new}")
+            cur.execute(f"CREATE TABLE {new} ({cols_sql})")
+            with cur.copy(f"COPY {new} ({col_list}) FROM STDIN{options}") as copy:
+                feed(copy)
+            cur.execute(f"ANALYZE {new}")
             cur.execute(f"DROP TABLE IF EXISTS {schema}.{DATA_TABLE}")
-            cur.execute(f"CREATE TABLE {schema}.{DATA_TABLE} ({cols_sql})")
-            with cur.copy(f"COPY {schema}.{DATA_TABLE} ({col_list}) FROM STDIN") as copy:
-                for row in df.itertuples(index=False, name=None):
-                    copy.write_row([_to_copy_value(v, t) for v, t in zip(row, dtypes)])
-            cur.execute(f"ANALYZE {schema}.{DATA_TABLE}")
+            cur.execute(f"ALTER TABLE {new} RENAME TO {DATA_TABLE}")
+            cur.execute(f"GRANT USAGE ON SCHEMA {schema} TO {READONLY_ROLE}")
+            cur.execute(f"GRANT SELECT ON {schema}.{DATA_TABLE} TO {READONLY_ROLE}")
         raw.commit()
-    except Exception:
+    except BaseException:
         raw.rollback()
         raise
     finally:
         raw.close()
 
-    with engine.begin() as conn:
-        grant_reader_on_schema(conn, schema)
+
+def write_table(schema: str, df: pd.DataFrame, profile: List[Dict[str, Any]]) -> int:
+    """(Re)create <schema>.data from a DataFrame. Returns rows written."""
+    dtypes = [c["dtype"] for c in profile]
+
+    def feed(copy) -> None:
+        for row in df.itertuples(index=False, name=None):
+            copy.write_row([_to_copy_value(v, t) for v, t in zip(row, dtypes)])
+
+    load_table(schema, profile, feed)
     return len(df)
 
 
@@ -431,15 +491,11 @@ def drop_project_schema(schema: str) -> None:
 # ---------------------------------------------------------------------------
 def ingest_file(schema: str, contents: bytes, filename: str) -> Dict[str, Any]:
     """
-    Full ingestion. Returns {"row_count", "columns" (profile), "preview"}.
+    Full in-memory ingestion. Returns {"row_count", "columns" (profile)}.
     Raises IngestionError for problems the user should see.
     """
     df = read_file(contents, filename)
     df, profile = prepare_dataframe(df)
     rows = write_table(schema, df, profile)
-    preview = [
-        {k: _json_safe(v) for k, v in rec.items()}
-        for rec in df.head(10).astype(object).where(df.head(10).notna(), None).to_dict("records")
-    ]
     logger.info(f"Ingested {rows} rows x {len(profile)} cols into {schema}.{DATA_TABLE}")
-    return {"row_count": rows, "columns": profile, "preview": preview}
+    return {"row_count": rows, "columns": profile}

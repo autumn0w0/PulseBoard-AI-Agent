@@ -1,6 +1,6 @@
 # PulseBoard — product vision & roadmap
 
-_Last updated: 1 Dec 2026_
+_Last updated: 25 Dec 2026_
 
 ## Vision
 1. Data goes in (upload CSV / Excel / JSON)
@@ -26,10 +26,15 @@ _Last updated: 1 Dec 2026_
 3. ✅ **Frontend** — projects, upload, dashboard, data view, Ask AI.
 4. ✅ **Personalisation** — chart type, colour, colour theme, width, position, title, remove, undo; from the widget menu,
    drag & drop, or the chat ("make the type chart a pie"). `pipelines/dashboard/editor.py`.
-5. ⏳ **Security & quality**
+5. ⏳ **Data pipeline**
+   - ✅ Large files: CSV / TSV up to 2 GB in the background (chunked upload → Parquet raw layer → DuckDB → Postgres)
+   - Data quality report (values that didn't parse, blanks, duplicates) and load history
+   - Pre-computed summary tables for big datasets; append / upsert instead of replacing everything
+   - Import from another database
+6. ⏳ **Security & quality**
    - Rotate the old MongoDB Atlas credentials that are in git history
    - Authentication (JWT) and ownership checks on every project route
-   - More tests (API, ingestion, generator), Langfuse tracing for LLM calls
+   - More tests (API, generator), Langfuse tracing for LLM calls
 
 ## Ideas (not planned yet)
 - Derived KPIs (ratios, filtered sums, YoY growth); unpivot wide-format files at upload
