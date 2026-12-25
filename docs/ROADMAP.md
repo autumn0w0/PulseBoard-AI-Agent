@@ -12,8 +12,10 @@ _Last updated: 25 Dec 2026_
 
 ## Architecture
 - **PostgreSQL** for everything. Each project's upload becomes a real table in its own schema (`p_<12 hex>.data`).
-  Every chart, KPI and chat answer is a SQL query on it, run read-only (role `pulseboard_reader`, schema-locked, time limit).
-- **Dashboard spec** — one JSON document per project (widgets, theme, layout mode, undo stack); data is always queried live.
+  Every chart, KPI and chat answer comes from a SQL query on it, run read-only (role `pulseboard_reader`, schema-locked, time limit).
+- **Data layers** — raw copy on disk (Parquet) → cleaned `data` table → `summary` (stored dashboard results, emptied by every
+  load). DuckDB processes CSV / TSV from disk; adding rows re-runs the same steps on the combined raw copies.
+- **Dashboard spec** — one JSON document per project (widgets, theme, layout mode, undo stack); it holds no data.
 - **Generation** — KPIs computed in code → one Gemini call picks KPIs + charts → each chart compiled to SQL from real
   column names and validated → rule-based fallback when the AI fails.
 - **Chat** — text-to-SQL with a sqlglot safety check and error-feedback retries; can also edit the dashboard.

@@ -4,7 +4,16 @@ Upload a data file → get a dashboard built by AI → ask an AI data analyst ab
 
 This repo is the **API**. The web app is in [PulseBoard-UI](https://github.com/autumn0w0/PulseBoard-UI) — you need both.
 
-**Stack:** FastAPI · PostgreSQL 17 (users, projects, dashboards, chat and the uploaded data itself) · Gemini via `google-genai` (Cohere as fallback) · SQLAlchemy + Alembic · sqlglot
+**Stack:** FastAPI · PostgreSQL 17 (users, projects, dashboards, chat and the uploaded data itself) · Gemini via `google-genai` (Cohere as fallback) · DuckDB + Parquet (file processing) · SQLAlchemy + Alembic · sqlglot
+
+```
+CSV / TSV / Excel / JSON
+        │  background job
+        ▼
+ raw copy on disk ──► DuckDB / pandas ──► data ──► summary ──► dashboard, Excel export
+                     types · cleaning ·  (Postgres, one schema per project)
+                     quality checks         └────► Ask AI (text-to-SQL)
+```
 
 ---
 
@@ -70,6 +79,15 @@ cd PulseBoard-AI-Agent && docker compose up -d && source venv/bin/activate && py
 cd PulseBoard-UI && npm run dev
 ```
 
+### After pulling an update
+
+```bash
+pip install -r requirements.txt     # new packages
+alembic upgrade head                # new tables / columns
+```
+
+Then restart the API. In PulseBoard-UI, run `npm install`.
+
 ---
 
 ## Configuration (`.env`)
@@ -103,7 +121,7 @@ Models live in `helpers/llm/config.yml` (primary `gemini-3.5-flash-lite`, fallba
 ```bash
 docker compose logs -f postgres     # logs
 docker compose stop                 # stop, keep data
-docker compose down -v              # delete everything INCLUDING all data
+docker compose down -v              # delete everything INCLUDING all data (raw copies stay in ./storage)
 ```
 
 ### Troubleshooting
@@ -114,6 +132,7 @@ docker compose down -v              # delete everything INCLUDING all data
 | Browser shows CORS errors | The UI must run on a URL listed in `FRONTEND_URL` (default port 3000) |
 | `/health` says database unreachable | `docker compose up -d`, then check `DATABASE_URL` uses port 5434 |
 | "The database needs an update", `relation "…" does not exist` / `role "pulseboard_reader" does not exist` | Run `alembic upgrade head` |
+| "This data was uploaded before PulseBoard kept a raw copy" | Upload the full file once with **Replace everything**; after that you can add rows |
 | Port 5434 or 6390 already in use | Change `POSTGRES_PORT` / `REDIS_PORT` **and** `DATABASE_URL` in `.env` |
 | Dashboard says "Built with rules (AI unavailable)" | Gemini call failed — check `GEMINI_API_KEY` and the API logs |
 
@@ -160,7 +179,7 @@ while the dashboard is built in the background, so opening it doesn't scan the d
 - **Report** — values that couldn't be read (with examples), duplicate rows, placeholders such as "Unspecified" that count as
   real values, empty and single-value columns, share of filled cells.
 - **History** (`data_loads`) — every upload, failed ones included: file, size, rows, duration, error, and which columns were
-  added, removed or changed type since the previous load.
+  added, removed or changed type since the previous load; rows added and updated.
 
 ### 2. AI-built dashboard
 
@@ -175,6 +194,9 @@ while the dashboard is built in the background, so opening it doesn't scan the d
    Ids and coordinates are never added up. If Gemini fails, a rule-based plan is used — a dashboard is always produced.
 4. **Layout** — one-screen "bento" grid: KPI row, a wide trend chart, charts three per row, map and table last.
 
+Bars can also group a date column by **hour of day** or **day of week** (`x_part`), and "daily / monthly" in AI titles is
+corrected to match how the chart is grouped.
+
 Chart types: `bar`, `horizontal_bar`, `line`, `area`, `pie`, `scatter`, `histogram`, `heatmap`, `map`, `table` + `kpi` cards.
 Columns stored "in millions" (e.g. `Box Office (M)`) are shown in real units.
 
@@ -183,7 +205,8 @@ Columns stored "in millions" (e.g. `Box Office (M)`) are shown in real units.
 `pipelines/analyst/agent.py` — question → Gemini writes one PostgreSQL `SELECT` → **safety check** (`sql_guard.py`,
 sqlglot: one SELECT, only the project's `data` table, no system tables/functions) → run read-only → on error the
 error is fed back to Gemini (3 tries) → answer text + KPI / chart / table + follow-up questions.
-Any answer can be pinned to the dashboard ("Add to dashboard").
+"By hour / weekday / month" answers always cover every value, and when a result was cut to a top-N the AI is told not to
+draw conclusions about the rest. Any answer can be pinned to the dashboard ("Add to dashboard").
 
 ### 4. Personalisation
 
@@ -201,7 +224,7 @@ The first move/resize switches the dashboard to a manual layout that keeps the u
 ### 5. Excel export
 
 `export.py`: **Summary** sheet (all KPIs), **one sheet per chart** (data + native Excel chart for bar/line/area/pie),
-**Data** sheet (first 100,000 rows).
+**Data** sheet (first 100,000 rows). Written row by row, so memory stays low on big datasets.
 
 ---
 
@@ -217,13 +240,13 @@ Interactive docs with request/response examples: **http://localhost:8000/docs**
 | GET | `/api/users/{user_id}/projects` | user's projects (most recent first) |
 | POST | `/api/projects` | create project |
 | GET / DELETE | `/api/projects/{project_id}` | get / delete project (deletes its data) |
-| POST | `/api/projects/{project_id}/upload` | upload a file; loads it and builds the dashboard in background → `job` |
+| POST | `/api/projects/{project_id}/upload` | upload a file in the background → `job`; `?mode=replace` (default), `append` or `upsert&key=<column>` |
 | GET | `/api/projects/{project_id}/dataset` | column profile + preview rows |
 | POST | `/api/projects/{project_id}/dashboard/generate` | (re)build the dashboard in background → `job` |
 | GET | `/api/projects/{project_id}/quality` | data quality report + load history |
 | GET | `/api/config` | upload limits |
 | GET | `/api/jobs/{job_id}` | job progress: `status` queued/running/done/failed, `progress` 0-100, `step` |
-| GET | `/api/projects/{project_id}/dashboard` | widgets with live data, `theme`, `palettes`, `can_undo` (`?debug=true` adds SQL) |
+| GET | `/api/projects/{project_id}/dashboard` | widgets with their data, `theme`, `palettes`, `can_undo` (`?debug=true` adds SQL) |
 | POST | `/api/projects/{project_id}/dashboard/edit` | personalise: `{"ops": [...]}` (see below) |
 | POST | `/api/projects/{project_id}/dashboard/undo` | undo the last edit |
 | DELETE | `/api/projects/{project_id}/dashboard/widgets/{widget_id}` | remove a widget (undoable) |
@@ -255,11 +278,12 @@ Themes: `default`, `ocean`, `forest`, `sunset`, `berry`, `vivid`, `mono`. Widths
 
 ## How data is stored
 
-- App tables (users, projects, datasets, dashboards, chat_messages, jobs) live in schema `public`.
+- App tables (users, projects, datasets, data_loads, dashboards, chat_messages, jobs) live in schema `public`.
 - Each project gets its own schema `p_<12 hex>`: `data` (the rows, with real column types) and `summary` (stored dashboard results).
+- The latest raw copy of each project's file is in `STORAGE_DIR/<schema>/`: Parquet, or the original Excel / JSON file.
 - A dashboard is one JSON document (`dashboards.spec`): widgets (type, columns, SQL, encoding, layout, style), theme, layout mode and the undo stack. Data is never stored in it.
 - Every chart / KPI / chat query on project data goes through `run_readonly_query()`: read-only transaction, read-only
-  role `pulseboard_reader`, `search_path` locked to that project's schema, time limit `QUERY_TIMEOUT_MS`.
+  role `pulseboard_reader`, `search_path` locked to that project's schema, time limit `QUERY_TIMEOUT_MS` (60 s while a dashboard is built in the background).
 
 ## Project layout
 
@@ -280,7 +304,7 @@ pipelines/
   ingestion/quality.py   data quality report from the column profile
   ingestion/history.py   load history (data_loads)
   ingestion/storage.py   files on disk: limits, chunked save, raw copies
-  ingestion/upload_job.py  background job: load, then build the dashboard
+  ingestion/upload_job.py  background job: load, then build or refresh the dashboard
   dashboard/             kpis.py, widgets.py (spec → SQL), summaries.py (stored results), generator.py, editor.py (personalisation), export.py
   analyst/               agent.py (chat), sql_guard.py (SQL safety check)
 migrations/              Alembic migrations
@@ -292,7 +316,7 @@ docs/ROADMAP.md          product plan and phases
 
 ```bash
 pip install pytest
-python -m pytest tests          # ingestion, SQL guard, dashboard editor, chat edit flow — no database or API key needed
+python -m pytest tests          # ingestion, incremental loads, data quality, charts, SQL guard, editor, chat — no database or API key needed
 python -m tests.call_llm_example  # live LLM smoke test (needs GEMINI_API_KEY)
 ```
 
