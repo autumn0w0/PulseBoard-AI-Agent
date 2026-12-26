@@ -12,6 +12,9 @@ sqlalchemy>=2.0.44
 psycopg[binary]>=3.2.12
 alembic>=1.17
 
+# Copy projects to BigQuery (optional feature)
+google-cloud-bigquery>=3.38
+
 # LLM providers (all called through helpers/llm/call_llm.py)
 google-genai>=1.50
 cohere>=5.18

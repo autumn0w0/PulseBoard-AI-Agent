@@ -1,6 +1,6 @@
 # PulseBoard — product vision & roadmap
 
-_Last updated: 25 Dec 2026_
+_Last updated: 26 Dec 2026_
 
 ## Vision
 1. Data goes in (upload CSV / Excel / JSON)
@@ -32,7 +32,8 @@ _Last updated: 25 Dec 2026_
    - ✅ Large files: CSV / TSV up to 2 GB in the background (chunked upload → Parquet raw layer → DuckDB → Postgres)
    - ✅ Data quality report (unreadable values, duplicates, placeholders, blanks) and load history with column changes
    - ✅ Summary layer (stored dashboard results per data version); append / upsert with a key column
-   - Import from another database
+   - ✅ Copy any project to BigQuery, with every column checked
+   - Import from another database or BigQuery
 6. ⏳ **Security & quality**
    - Rotate the old MongoDB Atlas credentials that are in git history
    - Authentication (JWT) and ownership checks on every project route

@@ -106,6 +106,8 @@ Then restart the API. In PulseBoard-UI, run `npm install`.
 | `MAX_SPREADSHEET_MB` | `50` | size limit for Excel / JSON (opened in memory) |
 | `INGEST_MEMORY_LIMIT` | `1GB` | memory DuckDB may use per upload; beyond that it uses the disk |
 | `STORAGE_DIR` | `./storage` | raw copies of uploads |
+| `BIGQUERY_PROJECT` | — | Google Cloud project for **Send to BigQuery**; empty = off |
+| `BIGQUERY_DATASET` / `BIGQUERY_LOCATION` | `pulseboard` / `US` | where the copies go |
 | `REDIS_PORT`, `REDIS_URL` | `6390` | started by Docker, not used by the code yet (jobs run in-process) |
 | `LOG_LEVEL`, `DEBUG` | `info`, `true` | |
 
@@ -155,8 +157,8 @@ loaded, so a file that can't be read changes nothing.
 Both give each column a meaning (measure, category, time, geo, label, id, free text; currency / percent hints).
 A column becomes a number or date when at least 95% of its values parse; the profile's `invalid_count` says how many didn't.
 
-Measured on NYC 311 data (53 columns, 4 cores): 225 MB / 365k rows → dashboard in about 12 s;
-900 MB / 1.46M rows → loaded in about 30 s with a 650 MB memory peak.
+Measured on NYC 311 data (53 columns, 4 cores): 225 MB / 364,558 rows → dashboard in about 12 s.
+Load test, the same file repeated 4 times (900 MB / 1,458,232 rows): loaded in about 30 s with a 650 MB memory peak.
 
 **Adding data** — a later file can also be added to what's there (`?mode=`):
 
@@ -180,6 +182,19 @@ while the dashboard is built in the background, so opening it doesn't scan the d
   real values, empty and single-value columns, share of filled cells.
 - **History** (`data_loads`) — every upload, failed ones included: file, size, rows, duration, error, and which columns were
   added, removed or changed type since the previous load; rows added and updated.
+
+### Copy to BigQuery (optional)
+
+`pipelines/warehouse/bigquery.py`, **⋯ → Send to BigQuery** in the UI. Copies any project's `data` table to
+`<BIGQUERY_PROJECT>.<BIGQUERY_DATASET>.<name>_<id>` through Parquet, then runs the same checks in both databases: rows, and for every
+column filled values, different values and contents. Works in the free sandbox, without billing.
+
+- **Partitions** — by month of the fullest date column. The month is a number in its own column (`created_date_month = 201906`),
+  because the sandbox deletes date partitions older than 60 days. Filter on that column to scan less.
+- **Clustering** — up to two columns people filter on: few different values, few blanks, not dominated by one value.
+- A new copy replaces the old one. A table PulseBoard didn't create is never overwritten. Deleting a project leaves its copy in BigQuery.
+
+Set-up: put `BIGQUERY_PROJECT` in `.env`, run `gcloud auth application-default login` once, restart the API.
 
 ### 2. AI-built dashboard
 
@@ -244,6 +259,7 @@ Interactive docs with request/response examples: **http://localhost:8000/docs**
 | GET | `/api/projects/{project_id}/dataset` | column profile + preview rows |
 | POST | `/api/projects/{project_id}/dashboard/generate` | (re)build the dashboard in background → `job` |
 | GET | `/api/projects/{project_id}/quality` | data quality report + load history |
+| GET / POST | `/api/projects/{project_id}/bigquery` | copy plan and last copy / copy to BigQuery in background → `job` |
 | GET | `/api/config` | upload limits |
 | GET | `/api/jobs/{job_id}` | job progress: `status` queued/running/done/failed, `progress` 0-100, `step` |
 | GET | `/api/projects/{project_id}/dashboard` | widgets with their data, `theme`, `palettes`, `can_undo` (`?debug=true` adds SQL) |
@@ -278,7 +294,7 @@ Themes: `default`, `ocean`, `forest`, `sunset`, `berry`, `vivid`, `mono`. Widths
 
 ## How data is stored
 
-- App tables (users, projects, datasets, data_loads, dashboards, chat_messages, jobs) live in schema `public`.
+- App tables (users, projects, datasets, data_loads, cloud_copies, dashboards, chat_messages, jobs) live in schema `public`.
 - Each project gets its own schema `p_<12 hex>`: `data` (the rows, with real column types) and `summary` (stored dashboard results).
 - The latest raw copy of each project's file is in `STORAGE_DIR/<schema>/`: Parquet, or the original Excel / JSON file.
 - A dashboard is one JSON document (`dashboards.spec`): widgets (type, columns, SQL, encoding, layout, style), theme, layout mode and the undo stack. Data is never stored in it.
@@ -306,6 +322,7 @@ pipelines/
   ingestion/storage.py   files on disk: limits, chunked save, raw copies
   ingestion/upload_job.py  background job: load, then build or refresh the dashboard
   dashboard/             kpis.py, widgets.py (spec → SQL), summaries.py (stored results), generator.py, editor.py (personalisation), export.py
+  warehouse/bigquery.py  copy a project to BigQuery and compare every column
   analyst/               agent.py (chat), sql_guard.py (SQL safety check)
 migrations/              Alembic migrations
 tests/                   pytest

@@ -101,6 +101,21 @@ class DataLoad(Base):
     finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class CloudCopy(Base):
+    """The latest copy of a project's data in BigQuery."""
+    __tablename__ = "cloud_copies"
+
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    table_id: Mapped[str] = mapped_column(String(400))  # project.dataset.table
+    row_count: Mapped[int] = mapped_column(BigInteger)
+    size_bytes: Mapped[int] = mapped_column(BigInteger)
+    layout: Mapped[Dict[str, Any]] = mapped_column(JSONB)  # {partition, cluster}
+    checks: Mapped[int] = mapped_column(Integer)
+    differences: Mapped[List[Dict[str, Any]]] = mapped_column(JSONB)  # [{check, postgres, bigquery}]
+    data_uploaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))  # which data was copied
+    copied_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class Dashboard(Base):
     """Generated dashboard: list of widgets (KPI cards + charts), each backed by SQL."""
     __tablename__ = "dashboards"

@@ -45,6 +45,7 @@ from pipelines.ingestion.storage import (
     save_upload,
 )
 from pipelines.ingestion.upload_job import run_upload
+from pipelines.warehouse import bigquery
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api")
@@ -312,9 +313,37 @@ def get_quality(project_id: uuid.UUID):
             load = latest_loaded(s, project_id)
             loads = list_loads(s, project_id)
         except ProgrammingError:
-            raise HTTPException(503, "The database needs an update: run `alembic upgrade head` in PulseBoard-AI-Agent.")
+            raise HTTPException(503, MIGRATE)
         report = build_report(ds.columns, ds.row_count, load and load.raw_rows, load and load.duplicate_rows) if ds else None
     return {"status": "success", "project_id": str(project_id), "report": report, "loads": loads}
+
+
+MIGRATE = "The database needs an update: run `alembic upgrade head` in PulseBoard-AI-Agent."
+
+
+@router.get("/projects/{project_id}/bigquery", tags=["BigQuery"])
+def get_bigquery(project_id: uuid.UUID):
+    """Where a copy in BigQuery would go and how it would be stored, plus the last copy and its checks."""
+    with get_session() as s:
+        project = _get_project(s, project_id)
+        if not project.dataset:
+            raise HTTPException(404, "No data uploaded for this project yet")
+        try:
+            return {"status": "success", "project_id": str(project_id), **bigquery.describe(s, project)}
+        except ProgrammingError:
+            raise HTTPException(503, MIGRATE)
+
+
+@router.post("/projects/{project_id}/bigquery", tags=["BigQuery"], status_code=202)
+def copy_to_bigquery(project_id: uuid.UUID):
+    """Copy the project's data to BigQuery and compare every column, in the background. Replaces the last copy."""
+    if not bigquery.enabled():
+        raise HTTPException(400, "BigQuery isn't set up. Add BIGQUERY_PROJECT to .env and restart the API.")
+    get_bigquery(project_id)  # 404 / 503 now rather than in the job
+    try:
+        return {"status": "accepted", "job": start_job(project_id, "bigquery", bigquery.copy_project, changes_project=False)}
+    except JobConflict:
+        raise HTTPException(409, BUSY)
 
 
 # ---------------------------------------------------------------------------

@@ -72,10 +72,12 @@ def active_job(project_id: uuid.UUID) -> Optional[Job]:
         )
 
 
-def start_job(project_id: uuid.UUID, kind: str, fn: JobFn, reuse: bool = True) -> Dict[str, Any]:
+def start_job(project_id: uuid.UUID, kind: str, fn: JobFn, reuse: bool = True,
+              changes_project: bool = True) -> Dict[str, Any]:
     """
     Queue fn in the background. One job per project at a time: if the same kind is already
     running, return that job (reuse=True); otherwise raise JobConflict.
+    changes_project=False: the job only reads the project, so its status stays as it is.
     """
     with _start_lock:
         existing = active_job(project_id)
@@ -88,7 +90,9 @@ def start_job(project_id: uuid.UUID, kind: str, fn: JobFn, reuse: bool = True) -
             project = s.get(Project, project_id)
             if project is None:
                 raise JobCancelled()
-            previous_status, project.status = project.status, "processing"
+            previous_status = project.status
+            if changes_project:
+                project.status = "processing"
             job = Job(project_id=project_id, kind=kind, status="queued", progress=0, step="Queued")
             s.add(job)
             s.flush()
@@ -114,7 +118,7 @@ def start_job(project_id: uuid.UUID, kind: str, fn: JobFn, reuse: bool = True) -
                 logger.warning(f"Job {job_id} ({kind}) failed: {e}")
             else:
                 logger.exception(f"Job {job_id} ({kind}) failed")
-            status = previous_status if expected and e.restore_status else "failed"
+            status = previous_status if not changes_project or (expected and e.restore_status) else "failed"
             with get_session() as s:
                 s.execute(update(Project).where(Project.id == project_id).values(status=status))
             _set(job_id, status="failed", error=str(e)[:2000],
